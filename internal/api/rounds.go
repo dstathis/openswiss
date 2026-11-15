@@ -228,3 +228,88 @@ func formatPairings(eng *swisstools.Tournament, pairings []swisstools.Pairing) [
 	}
 	return result
 }
+
+// AmendResults corrects results in a Swiss round that has already been
+// completed, including in a tournament that has already finished. Pairings are
+// never changed: later rounds were played as paired, so only points, records
+// and tiebreakers move.
+//
+// Co-organizer rather than Judge, unlike SubmitResults: on a finished
+// tournament this rewrites the public career statistics of everyone who
+// attended, which deserves the tier that starts and finishes the event.
+func (a *RoundsAPI) AmendResults(w http.ResponseWriter, r *http.Request) {
+	id, _ := strconv.ParseInt(chi.URLParam(r, "id"), 10, 64)
+	if !middleware.AuthorizeTournament(w, r, a.DB, id, models.TierCoOrganizer) {
+		return
+	}
+	round, err := strconv.Atoi(chi.URLParam(r, "round"))
+	if err != nil || round < 1 {
+		jsonError(w, http.StatusNotFound, "not found")
+		return
+	}
+
+	var batch resultBatch
+	if err := decodeJSON(r, &batch); err != nil {
+		jsonError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	if len(batch.Results) == 0 {
+		jsonError(w, http.StatusBadRequest, "no results supplied")
+		return
+	}
+
+	if err := amendRound(r, a.DB, id, round, false, batch.Results); err != nil {
+		jsonError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	jsonResponse(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+// amendRound applies a batch of corrections to one round and rebuilds the
+// statistics projection when the tournament already has one. Shared by the
+// Swiss and playoff endpoints, and it calls the same internal/engine functions
+// as the web form, so the two surfaces cannot disagree about what a correction
+// does or about logging it.
+func amendRound(r *http.Request, database *sql.DB, tournamentID int64, round int, playoff bool, entries []resultEntry) error {
+	amendments := make([]engine.Amendment, len(entries))
+	for i, e := range entries {
+		amendments[i] = engine.Amendment{
+			PlayerID: e.PlayerID,
+			Wins:     e.Wins,
+			Losses:   e.Losses,
+			Draws:    e.Draws,
+		}
+	}
+	var actorID int64
+	if u := middleware.GetUser(r.Context()); u != nil {
+		actorID = u.ID
+	}
+	correction := engine.Correction{
+		TournamentID: tournamentID,
+		Round:        round,
+		ActorUserID:  actorID,
+	}
+
+	return engine.WithTournamentEngine(r.Context(), database, tournamentID,
+		func(tx *sql.Tx, t *models.Tournament, eng *swisstools.Tournament) (string, error) {
+			var err error
+			if playoff {
+				err = engine.AmendPlayoffRound(eng, correction, amendments)
+			} else {
+				err = engine.AmendSwissRound(eng, correction, amendments)
+			}
+			if err != nil {
+				return "", err
+			}
+			// A tournament in 'playoff' has a projection too: finishing the
+			// Swiss rounds passes through 'finished' before StartPlayoff moves
+			// it on.
+			if t.Status == models.TournamentStatusFinished || t.Status == models.TournamentStatusPlayoff {
+				if err := engine.ReprojectResults(r.Context(), tx, t, eng); err != nil {
+					return "", err
+				}
+			}
+			// A correction never moves a tournament between states.
+			return "", nil
+		})
+}

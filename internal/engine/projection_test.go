@@ -188,3 +188,205 @@ func TestDeletingTournamentClearsProjection(t *testing.T) {
 		t.Errorf("expected tournament_results to cascade away, got %d", n)
 	}
 }
+
+// correctRound applies a Swiss correction the way the handlers and the REST
+// endpoint do: amend inside WithTournamentEngine, then rebuild the projection
+// in the same transaction when the tournament already has one.
+func correctRound(t *testing.T, database *sql.DB, tournamentID int64, round int, as []Amendment) {
+	t.Helper()
+	ctx := context.Background()
+	err := WithTournamentEngine(ctx, database, tournamentID,
+		func(tx *sql.Tx, tr *models.Tournament, eng *st.Tournament) (string, error) {
+			if err := AmendSwissRound(eng, Correction{TournamentID: tr.ID, Round: round}, as); err != nil {
+				return "", err
+			}
+			if tr.Status == models.TournamentStatusFinished || tr.Status == models.TournamentStatusPlayoff {
+				if err := ReprojectResults(ctx, tx, tr, eng); err != nil {
+					return "", err
+				}
+			}
+			return "", nil
+		})
+	if err != nil {
+		t.Fatalf("correct round %d: %v", round, err)
+	}
+}
+
+// regIDFor maps a swisstools player ID to the registration row it belongs to.
+func regIDFor(t *testing.T, database *sql.DB, tournamentID int64, enginePlayerID int) int64 {
+	t.Helper()
+	regs, err := db.ListRegistrations(context.Background(), database, tournamentID)
+	if err != nil {
+		t.Fatalf("list registrations: %v", err)
+	}
+	for _, r := range regs {
+		if r.EnginePlayerID != nil && *r.EnginePlayerID == enginePlayerID {
+			return r.ID
+		}
+	}
+	t.Fatalf("no registration for engine player %d", enginePlayerID)
+	return 0
+}
+
+// firstRealPairing returns the first round-1 pairing that is not a bye.
+func firstRealPairing(t *testing.T, tourn *models.Tournament) st.Pairing {
+	t.Helper()
+	eng, err := st.LoadTournament(tourn.EngineState)
+	if err != nil {
+		t.Fatalf("load engine: %v", err)
+	}
+	pairings, err := eng.GetRoundByNumber(1)
+	if err != nil {
+		t.Fatalf("round 1: %v", err)
+	}
+	for _, p := range pairings {
+		if p.PlayerB() != st.BYE_OPPONENT_ID {
+			return p
+		}
+	}
+	t.Fatal("no non-bye pairing in round 1")
+	return st.Pairing{}
+}
+
+type projectedResult struct {
+	Points    int
+	Wins      int
+	Losses    int
+	FinalRank int
+}
+
+func resultRowFor(t *testing.T, database *sql.DB, tournamentID, regID int64) projectedResult {
+	t.Helper()
+	var p projectedResult
+	err := database.QueryRow(
+		`SELECT points, wins, losses, final_rank FROM tournament_results
+		 WHERE tournament_id = $1 AND registration_id = $2`,
+		tournamentID, regID).Scan(&p.Points, &p.Wins, &p.Losses, &p.FinalRank)
+	if err != nil {
+		t.Fatalf("read tournament_results for reg %d: %v", regID, err)
+	}
+	return p
+}
+
+func matchOutcomeFor(t *testing.T, database *sql.DB, tournamentID, regID int64, round int) string {
+	t.Helper()
+	var outcome string
+	err := database.QueryRow(
+		`SELECT outcome FROM matches
+		 WHERE tournament_id = $1 AND player_reg_id = $2 AND round = $3 AND NOT playoff`,
+		tournamentID, regID, round).Scan(&outcome)
+	if err != nil {
+		t.Fatalf("read match outcome for reg %d: %v", regID, err)
+	}
+	return outcome
+}
+
+// Correcting a result in a finished tournament must rewrite the statistics
+// projection, because that is the only thing the player statistics pages read.
+func TestCorrectionReprojectsResults(t *testing.T) {
+	database := testDB(t)
+	tourn, _ := finishedTournament(t, database, "amend", 4)
+
+	match := firstRealPairing(t, tourn)
+	winnerReg := regIDFor(t, database, tourn.ID, match.PlayerA())
+	loserReg := regIDFor(t, database, tourn.ID, match.PlayerB())
+
+	if got := resultRowFor(t, database, tourn.ID, winnerReg); got.Points != 3 || got.Wins != 1 {
+		t.Fatalf("fixture winner should have 3 points and 1 win, got %+v", got)
+	}
+	if got := matchOutcomeFor(t, database, tourn.ID, winnerReg, 1); got != "win" {
+		t.Fatalf("fixture winner outcome = %q, want win", got)
+	}
+
+	resultsBefore := countRows(t, database, `SELECT count(*) FROM tournament_results WHERE tournament_id = $1`, tourn.ID)
+	matchesBefore := countRows(t, database, `SELECT count(*) FROM matches WHERE tournament_id = $1`, tourn.ID)
+
+	// Flip the match: the recorded winner actually lost 0-2.
+	correctRound(t, database, tourn.ID, 1, []Amendment{
+		{PlayerID: match.PlayerA(), Wins: 0, Losses: 2, Draws: 0},
+	})
+
+	if got := resultRowFor(t, database, tourn.ID, winnerReg); got.Points != 0 || got.Wins != 0 || got.Losses != 1 {
+		t.Errorf("former winner after correction = %+v, want 0 points / 0 wins / 1 loss", got)
+	}
+	if got := resultRowFor(t, database, tourn.ID, loserReg); got.Points != 3 || got.Wins != 1 || got.Losses != 0 {
+		t.Errorf("former loser after correction = %+v, want 3 points / 1 win / 0 losses", got)
+	}
+	if got := matchOutcomeFor(t, database, tourn.ID, winnerReg, 1); got != "loss" {
+		t.Errorf("former winner match outcome = %q, want loss", got)
+	}
+	if got := matchOutcomeFor(t, database, tourn.ID, loserReg, 1); got != "win" {
+		t.Errorf("former loser match outcome = %q, want win", got)
+	}
+	// Ranks are rebuilt, so the corrected loser is no longer alone at the top.
+	if got := resultRowFor(t, database, tourn.ID, loserReg); got.FinalRank != 1 {
+		t.Errorf("former loser final_rank = %d, want 1", got.FinalRank)
+	}
+
+	// Clear-then-rebuild, not insert-over-the-top: no duplicates, no orphans.
+	if got := countRows(t, database, `SELECT count(*) FROM tournament_results WHERE tournament_id = $1`, tourn.ID); got != resultsBefore {
+		t.Errorf("tournament_results count changed: %d -> %d", resultsBefore, got)
+	}
+	if got := countRows(t, database, `SELECT count(*) FROM matches WHERE tournament_id = $1`, tourn.ID); got != matchesBefore {
+		t.Errorf("matches count changed: %d -> %d", matchesBefore, got)
+	}
+}
+
+// Re-projecting an already-corrected tournament must be a no-op. This is the
+// invariant that makes `backfill-results --force` safe to run afterwards: if
+// the live correction path and the backfill path ever disagreed, running the
+// rebuild twice would change something.
+func TestCorrectionReprojectionIsStable(t *testing.T) {
+	database := testDB(t)
+	ctx := context.Background()
+	tourn, _ := finishedTournament(t, database, "stable", 4)
+
+	match := firstRealPairing(t, tourn)
+	correctRound(t, database, tourn.ID, 1, []Amendment{
+		{PlayerID: match.PlayerA(), Wins: 0, Losses: 2, Draws: 0},
+	})
+
+	type row struct {
+		reg    int64
+		points int
+		rank   int
+	}
+	snapshot := func() []row {
+		rows, err := database.Query(
+			`SELECT registration_id, points, final_rank FROM tournament_results
+			 WHERE tournament_id = $1 ORDER BY registration_id`, tourn.ID)
+		if err != nil {
+			t.Fatalf("snapshot: %v", err)
+		}
+		defer rows.Close()
+		var out []row
+		for rows.Next() {
+			var r row
+			if err := rows.Scan(&r.reg, &r.points, &r.rank); err != nil {
+				t.Fatalf("scan: %v", err)
+			}
+			out = append(out, r)
+		}
+		return out
+	}
+
+	before := snapshot()
+
+	err := WithTournamentEngine(ctx, database, tourn.ID,
+		func(tx *sql.Tx, tr *models.Tournament, eng *st.Tournament) (string, error) {
+			return "", ReprojectResults(ctx, tx, tr, eng)
+		})
+	if err != nil {
+		t.Fatalf("reproject: %v", err)
+	}
+
+	after := snapshot()
+	if len(before) != len(after) {
+		t.Fatalf("row count changed: %d -> %d", len(before), len(after))
+	}
+	for i := range before {
+		if before[i] != after[i] {
+			t.Errorf("row %d changed on re-projection: %+v -> %+v", i, before[i], after[i])
+		}
+	}
+}

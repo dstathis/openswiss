@@ -1526,3 +1526,46 @@ tbody tr:hover {
 .match-group .table-wrap {
     margin-top: 0.5rem;
 }
+
+/* ── Round history + correction page ── */
+.round-history {
+    list-style: none;
+    padding: 0;
+    margin: 0.5rem 0 1.5rem;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.5rem;
+}
+
+.round-history li {
+    margin: 0;
+}
+
+.round-history a {
+    display: inline-block;
+    padding: 0.35rem 0.75rem;
+    background: var(--color-surface);
+    background-image: var(--texture);
+    border: 1px solid var(--color-border);
+    border-radius: var(--radius);
+    text-decoration: none;
+    transition: border-color var(--transition), background var(--transition);
+}
+
+.round-history a:hover {
+    border-color: var(--color-border-strong);
+    background: var(--color-surface-hover);
+}
+
+/* Explains what a correction will and will not change, so an organizer is not
+   left guessing whether later rounds are about to be re-paired. */
+.notice {
+    margin: 1rem 0;
+    padding: 0.75rem 1rem;
+    max-width: 75ch;
+    color: var(--color-text-secondary);
+    background: var(--color-primary-subtle);
+    border-left: 3px solid var(--color-gold);
+    border-radius: var(--radius);
+    font-size: 0.92rem;
+}

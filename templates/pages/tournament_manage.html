@@ -95,36 +95,7 @@
 {{if and (eq .Tournament.Status "in_progress") .Pairings}}
 <h2>Round {{.CurrentRound}} — Enter Results</h2>
 <form method="POST" action="/tournaments/{{.Tournament.ID}}/results">
-    <div class="table-wrap">
-        <table>
-            <thead>
-                <tr>
-                    <th>Table</th>
-                    <th>Player A</th>
-                    <th>Player B</th>
-                    <th>A Wins</th>
-                    <th>B Wins</th>
-                    <th>Draws</th>
-                </tr>
-            </thead>
-            <tbody>
-                {{range $i, $p := .Pairings}}
-                <tr>
-                    <td>{{add $i 1}}</td>
-                    <td>{{$p.PlayerAName}}</td>
-                    <td>{{if $p.IsBye}}<em>BYE</em>{{else}}{{$p.PlayerBName}}{{end}}</td>
-                    {{if not $p.IsBye}}
-                    <td><input type="number" name="wins_a_{{$p.PlayerAID}}" value="{{$p.PlayerAWins}}" min="0" class="result-input"></td>
-                    <td><input type="number" name="wins_b_{{$p.PlayerAID}}" value="{{$p.PlayerBWins}}" min="0" class="result-input"></td>
-                    <td><input type="number" name="draws_{{$p.PlayerAID}}" value="{{$p.Draws}}" min="0" class="result-input"></td>
-                    {{else}}
-                    <td colspan="3"><em>Bye</em></td>
-                    {{end}}
-                </tr>
-                {{end}}
-            </tbody>
-        </table>
-    </div>
+    {{template "result_table" .Pairings}}
     <button type="submit" class="btn btn-primary">Save Results</button>
 </form>
 {{end}}
@@ -188,6 +159,19 @@
         </tbody>
     </table>
 </div>
+{{end}}
+
+{{if and .CanAmend .Rounds}}
+<h2>Round History</h2>
+<p>Correct a mis-entered result in any round. Pairings are never changed — only
+    points, records and tiebreakers.</p>
+<ul class="round-history">
+    {{range .Rounds}}
+    <li>
+        <a href="/tournaments/{{$.Tournament.ID}}/rounds/{{.Number}}/edit{{if .Playoff}}?playoff=1{{end}}">{{.Label}}</a>
+    </li>
+    {{end}}
+</ul>
 {{end}}
 
 <h2>Registrations ({{len .Registrations}})</h2>

@@ -149,3 +149,40 @@ func (a *PlayoffAPI) NextRound(w http.ResponseWriter, r *http.Request) {
 	}
 	jsonResponse(w, http.StatusOK, map[string]string{"status": "ok"})
 }
+
+// AmendResults corrects results in a playoff round the bracket has already
+// advanced past, including one in a playoff that has finished.
+//
+// The bracket itself is never rebuilt. Later rounds keep the players who
+// actually played them even when a correction flips who won this match, because
+// those matches really were played between those two people.
+//
+// round is 1-based, matching the Swiss endpoints and matches.round; the engine's
+// 0-based bracket index is an internal detail of internal/engine.
+func (a *PlayoffAPI) AmendResults(w http.ResponseWriter, r *http.Request) {
+	id, _ := strconv.ParseInt(chi.URLParam(r, "id"), 10, 64)
+	if !middleware.AuthorizeTournament(w, r, a.DB, id, models.TierCoOrganizer) {
+		return
+	}
+	round, err := strconv.Atoi(chi.URLParam(r, "round"))
+	if err != nil || round < 1 {
+		jsonError(w, http.StatusNotFound, "not found")
+		return
+	}
+
+	var batch resultBatch
+	if err := decodeJSON(r, &batch); err != nil {
+		jsonError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	if len(batch.Results) == 0 {
+		jsonError(w, http.StatusBadRequest, "no results supplied")
+		return
+	}
+
+	if err := amendRound(r, a.DB, id, round, true, batch.Results); err != nil {
+		jsonError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	jsonResponse(w, http.StatusOK, map[string]string{"status": "ok"})
+}

@@ -77,6 +77,23 @@ func WithTournamentEngine(ctx context.Context, database *sql.DB, tournamentID in
 	return tx.Commit()
 }
 
+// ReprojectResults rebuilds a tournament's statistics projection from the
+// current engine state, inside the caller's transaction. Use it after
+// correcting a result in a tournament that has already been projected -- one
+// that is 'finished', or 'playoff' (which passes through 'finished' on the way,
+// so its Swiss rows are already written).
+//
+// The Clear is load-bearing rather than defensive. results.Project inserts with
+// ON CONFLICT DO NOTHING, so projecting over existing rows would silently keep
+// the stale ones and the correction would never reach the statistics pages.
+// This is the same clear-then-rebuild that `backfill-results --force` does.
+func ReprojectResults(ctx context.Context, tx *sql.Tx, t *models.Tournament, eng *st.Tournament) error {
+	if err := results.Clear(ctx, tx, t.ID); err != nil {
+		return err
+	}
+	return projectResults(ctx, tx, t, eng)
+}
+
 // projectResults derives and writes the statistics projection for a finished
 // tournament. Safe to run more than once: the writes are idempotent.
 func projectResults(ctx context.Context, tx *sql.Tx, t *models.Tournament, eng *st.Tournament) error {

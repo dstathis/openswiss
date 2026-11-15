@@ -1,0 +1,30 @@
+{{template "layout" .}}
+{{define "title"}}Correct {{.Round.Label}}: {{.Tournament.Name}} — OpenSwiss{{end}}
+{{define "content"}}
+<h1>Correct Results — {{.Round.Label}}</h1>
+<p><a href="/tournaments/{{.Tournament.ID}}/manage">&larr; Back to {{.Tournament.Name}}</a></p>
+
+{{if .RoundAdvanced}}
+<p class="notice">
+    This round is already complete. Correcting a result here updates points,
+    records and tiebreakers, and so the standings.
+    {{if .Round.Playoff}}
+    The bracket itself does not change: later rounds keep the players who
+    actually played them, even if a correction changes who won this match.
+    {{else}}
+    Pairings do not change: later rounds were played as paired, so they stand.
+    {{end}}
+</p>
+{{end}}
+
+<form method="POST"
+    action="/tournaments/{{.Tournament.ID}}/rounds/{{.Round.Number}}/edit{{if .Round.Playoff}}?playoff=1{{end}}"
+    {{if .TournamentFinished}}
+    data-confirm="This tournament is finished. Changing a result will update the published standings and the career statistics of everyone who attended. Continue?"
+    {{else if .RoundAdvanced}}
+    data-confirm="Correct the results of a completed round? Standings will be recalculated."
+    {{end}}>
+    {{template "result_table" .Round.Pairings}}
+    <button type="submit" class="btn btn-primary">Save Corrections</button>
+</form>
+{{end}}

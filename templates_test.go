@@ -9,6 +9,7 @@ import (
 	"testing/fstest"
 	"time"
 
+	"github.com/dstathis/openswiss/internal/handlers"
 	"github.com/dstathis/openswiss/internal/models"
 )
 
@@ -863,5 +864,191 @@ func TestPlayerStatsEscapesOpponentNamesInLinks(t *testing.T) {
 	if !strings.Contains(html, `/players/Ann%20O%27Hara`) {
 		t.Errorf("opponent name not path-escaped in the link:\n%s",
 			fragment(t, html, `<h2>Head to Head</h2>`, `</section>`))
+	}
+}
+
+// editablePairing mirrors the display fields the shared result table template
+// reads off handlers' resolvedPairing, which is unexported. Templates are
+// duck-typed, so a local struct with the same field names exercises the real
+// partial.
+type editablePairing struct {
+	PlayerAID   int
+	PlayerBID   int
+	PlayerAName string
+	PlayerBName string
+	PlayerAWins int
+	PlayerBWins int
+	Draws       int
+	IsBye       bool
+	Recorded    bool
+	Editable    bool
+	Note        string
+}
+
+type editableRoundData struct {
+	Number   int
+	Playoff  bool
+	Label    string
+	Pairings []editablePairing
+}
+
+func roundEditData(round editableRoundData, finished, advanced bool) map[string]interface{} {
+	return map[string]interface{}{
+		"User":               nil,
+		"Tournament":         &models.Tournament{ID: 1, Name: "Test Cup", Status: models.TournamentStatusInProgress},
+		"Round":              round,
+		"TournamentFinished": finished,
+		"RoundAdvanced":      advanced,
+	}
+}
+
+// The shared partial renders inputs for a correctable match and the row's note
+// instead for one that cannot be corrected.
+func TestRoundEdit_EditableAndNonEditableRows(t *testing.T) {
+	html := renderPage(t, "round_edit.html", roundEditData(editableRoundData{
+		Number: 1,
+		Label:  "Round 1",
+		Pairings: []editablePairing{
+			{PlayerAID: 1, PlayerBID: 2, PlayerAName: "Alice", PlayerBName: "Bob",
+				PlayerAWins: 2, PlayerBWins: 1, Draws: 0, Recorded: true, Editable: true},
+			{PlayerAID: 3, PlayerBID: -1, PlayerAName: "Carol",
+				IsBye: true, Recorded: true, Note: "Bye"},
+			{PlayerAID: 4, PlayerBID: 5, PlayerAName: "Dave", PlayerBName: "Erin",
+				Note: "Not entered yet"},
+		},
+	}, false, true))
+
+	// The editable row is prefilled from the stored result.
+	for _, want := range []string{
+		`name="wins_a_1" value="2"`,
+		`name="wins_b_1" value="1"`,
+		`name="draws_1" value="0"`,
+		"Alice", "Bob",
+	} {
+		if !strings.Contains(html, want) {
+			t.Errorf("page missing %q", want)
+		}
+	}
+	// The bye and the unplayed match offer no inputs, just their note.
+	for _, unwanted := range []string{
+		`name="wins_a_3"`, `name="wins_a_4"`,
+	} {
+		if strings.Contains(html, unwanted) {
+			t.Errorf("page should not offer %q", unwanted)
+		}
+	}
+	for _, want := range []string{"Bye", "Not entered yet"} {
+		if !strings.Contains(html, want) {
+			t.Errorf("page missing note %q", want)
+		}
+	}
+	// It posts back to its own URL.
+	if !strings.Contains(html, `action="/tournaments/1/rounds/1/edit"`) {
+		t.Error("page does not post back to the round edit URL")
+	}
+}
+
+// A finished tournament gets the stronger warning, because a correction there
+// rewrites the published standings and every attendee's career statistics.
+func TestRoundEdit_FinishedTournamentWarnsAboutStatistics(t *testing.T) {
+	round := editableRoundData{Number: 1, Label: "Round 1", Pairings: []editablePairing{
+		{PlayerAID: 1, PlayerBID: 2, PlayerAName: "Alice", PlayerBName: "Bob", Recorded: true, Editable: true},
+	}}
+
+	finished := renderPage(t, "round_edit.html", roundEditData(round, true, true))
+	if !strings.Contains(finished, "career statistics") {
+		t.Error("finished tournament should warn about career statistics")
+	}
+
+	inProgress := renderPage(t, "round_edit.html", roundEditData(round, false, true))
+	if strings.Contains(inProgress, "career statistics") {
+		t.Error("an unfinished tournament should not claim career statistics change")
+	}
+	if !strings.Contains(inProgress, "data-confirm") {
+		t.Error("correcting a completed round should still confirm")
+	}
+}
+
+// The bracket and Swiss notes differ: pairings stand in both cases, but for a
+// bracket round what stands is who advanced.
+func TestRoundEdit_PlayoffRoundExplainsBracketIsKept(t *testing.T) {
+	playoff := renderPage(t, "round_edit.html", roundEditData(editableRoundData{
+		Number: 1, Playoff: true, Label: "Semifinals",
+		Pairings: []editablePairing{
+			{PlayerAID: 1, PlayerBID: 2, PlayerAName: "Alice", PlayerBName: "Bob", Recorded: true, Editable: true},
+		},
+	}, false, true))
+
+	if !strings.Contains(playoff, "Semifinals") {
+		t.Error("expected the bracket round label")
+	}
+	if !strings.Contains(playoff, "later rounds keep the players") {
+		t.Error("expected the bracket note explaining later rounds are kept")
+	}
+	// The playoff flag has to survive into the form action, or the POST would
+	// be read as a Swiss correction.
+	if !strings.Contains(playoff, `action="/tournaments/1/rounds/1/edit?playoff=1"`) {
+		t.Error("playoff form action must carry playoff=1")
+	}
+}
+
+// The live-round results form renders through the same partial, so a change to
+// it cannot silently break result entry.
+func TestTournamentManage_ResultsFormUsesSharedPartial(t *testing.T) {
+	data := liveManageData(nil)
+	data["Pairings"] = []editablePairing{
+		{PlayerAID: 1, PlayerBID: 2, PlayerAName: "Alice", PlayerBName: "Bob",
+			PlayerAWins: 2, PlayerBWins: 0, Draws: 0, Editable: true},
+		{PlayerAID: 3, PlayerBID: -1, PlayerAName: "Carol", IsBye: true, Note: "Bye"},
+	}
+	html := renderPage(t, "tournament_manage.html", data)
+
+	for _, want := range []string{
+		`action="/tournaments/1/results"`,
+		`name="wins_a_1" value="2"`,
+		`name="wins_b_1" value="0"`,
+		"Bye",
+	} {
+		if !strings.Contains(html, want) {
+			t.Errorf("manage results form missing %q", want)
+		}
+	}
+	if strings.Contains(html, `name="wins_a_3"`) {
+		t.Error("manage results form should not offer inputs for a bye")
+	}
+}
+
+// The round history is how a correction is reached, and it is Co-organizer only.
+func TestTournamentManage_RoundHistoryVisibility(t *testing.T) {
+	rounds := []handlers.RoundLink{
+		{Number: 1, Label: "Round 1"},
+		{Number: 2, Label: "Round 2"},
+		{Number: 1, Playoff: true, Label: "Finals"},
+	}
+
+	data := liveManageData(nil)
+	data["Rounds"] = rounds
+	data["CanAmend"] = true
+	html := renderPage(t, "tournament_manage.html", data)
+	for _, want := range []string{
+		"Round History",
+		`href="/tournaments/1/rounds/1/edit"`,
+		`href="/tournaments/1/rounds/2/edit"`,
+		`href="/tournaments/1/rounds/1/edit?playoff=1"`,
+	} {
+		if !strings.Contains(html, want) {
+			t.Errorf("manage page missing %q", want)
+		}
+	}
+
+	denied := liveManageData(nil)
+	denied["Rounds"] = rounds
+	denied["CanAmend"] = false
+	html = renderPage(t, "tournament_manage.html", denied)
+	if strings.Contains(html, "Round History") {
+		t.Error("round history must not render for staff below Co-organizer")
+	}
+	if strings.Contains(html, "/rounds/1/edit") {
+		t.Error("edit links must not render for staff below Co-organizer")
 	}
 }

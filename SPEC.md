@@ -135,6 +135,8 @@ Rules:
   the career record; the page says so.
 - **Names.** Opponents are linked by their *current* display name and labelled with the name they
   played under, which differ after a rename. Identity is keyed on `users.id`, never on a name.
+- **A corrected result updates these pages with no invalidation step.** An organizer can fix a mis-entered result in a completed round (see 4.5). Because career totals are aggregated per request from `tournament_results` and `matches`, and because a correction rebuilds both tables for that tournament inside the same transaction as the engine change (see 5.2), the correction appears on every affected player's page immediately — including their per-tournament rank and tiebreakers, their head-to-head record, and their match history. Nothing is cached and nothing needs recomputing out of band.
+
 - **A deleted tournament stops counting immediately.** Career totals are never stored — they are
   aggregated per request from `tournament_results` and `matches`, both of which cascade away with
   the tournament row (see 5.2). Deleting a finished tournament therefore removes it from the
@@ -211,21 +213,24 @@ The organizer drives the tournament through a management dashboard:
 1. **Start Tournament** — Locks registration (no new registrations unless organizer manually adds late entries). If `num_rounds` is set, calls `swisstools.SetMaxRounds()`. Calls `swisstools.StartTournament()` which pairs Round 1.
 2. **View Pairings** — Current round pairings displayed with table numbers. Past rounds viewable via `swisstools.GetRoundByNumber()`. Match results readable via `Pairing.PlayerAWins()`, `PlayerBWins()`, `Draws()`. Players also see their pairing on their own dashboard.
 3. **Enter Results** — Organizer enters match results (wins/losses/draws for each match). Calls `swisstools.AddResult()`.
-4. **Advance Round** — Once all results are in, organizer clicks "Next Round". Calls `swisstools.NextRound()` then `swisstools.Pair()`. If max rounds is set and reached, `NextRound()` automatically finishes the Swiss portion.
-5. **Round Timer** — Any staff member down to Judge sets a length in minutes and presses Start; the clock is then shared by everyone looking at the tournament page. It can be paused and resumed (the paused interval is added back, so the round does not lose it), restarted with a new length, or cleared. **Nothing is displayed until someone starts it** — there is no automatic clock. Past zero the display counts *up* in red, because a round does not end at time: players finish the turn they are on, and staff need to know how far over it has run. Timers are per round: advancing the round leaves the new round with no clock. Playoff rounds can be timed the same way.
-6. **Drop Player** — Organizer can drop a player between rounds. Calls `swisstools.RemovePlayerById()`.
-7. **Finish Swiss** — Organizer can explicitly end Swiss rounds via `swisstools.FinishTournament()`, or let `NextRound()` auto-finish when max rounds is reached.
-8. **View Standings** — Live standings available to all via `swisstools.GetStandings()`. Full player data available via `swisstools.GetPlayers()`.
+4. **Correct a Completed Round** — A result entered wrongly can be fixed later in the event or after it is over. Each paired round is listed on the manage dashboard with a link to `/tournaments/{id}/rounds/{round}/edit`, which shows that round's recorded results in the same form the live round uses. Saving calls `swisstools.SetResult()` for each changed match and then `swisstools.RecomputeStandings()` once, which rebuilds every player's points, record and tiebreakers by replaying the stored rounds. Bracket rounds work the same way via `swisstools.SetPlayoffResult()`. Co-organizer tier, not Judge: on a finished tournament a correction rewrites the public career statistics of everyone who attended. See 5.2 for how the statistics projection is rebuilt.
+
+   **A correction never changes pairings — Swiss or bracket.** Correcting round 1 does not re-pair round 2, and correcting a semifinal does not rebuild the final. Those matches were actually played between those people, so a correction fixes the record of a game, not the history of who sat down together; only points, records and tiebreakers move. One consequence is deliberate and surfaced in the UI: if a past playoff result is corrected so that the other player won, the bracket still records that the player who lost advanced, because those two people did play the next round. Correcting the *current*, not-yet-advanced bracket round needs no special handling — `NextPlayoffRound()` reads it when it advances, so the corrected winner progresses. Matches whose result was never entered are shown but not editable; the live-round form is where a result is first entered.
+5. **Advance Round** — Once all results are in, organizer clicks "Next Round". Calls `swisstools.NextRound()` then `swisstools.Pair()`. If max rounds is set and reached, `NextRound()` automatically finishes the Swiss portion.
+6. **Round Timer** — Any staff member down to Judge sets a length in minutes and presses Start; the clock is then shared by everyone looking at the tournament page. It can be paused and resumed (the paused interval is added back, so the round does not lose it), restarted with a new length, or cleared. **Nothing is displayed until someone starts it** — there is no automatic clock. Past zero the display counts *up* in red, because a round does not end at time: players finish the turn they are on, and staff need to know how far over it has run. Timers are per round: advancing the round leaves the new round with no clock. Playoff rounds can be timed the same way.
+7. **Drop Player** — Organizer can drop a player between rounds. Calls `swisstools.RemovePlayerById()`.
+8. **Finish Swiss** — Organizer can explicitly end Swiss rounds via `swisstools.FinishTournament()`, or let `NextRound()` auto-finish when max rounds is reached.
+9. **View Standings** — Live standings available to all via `swisstools.GetStandings()`. Full player data available via `swisstools.GetPlayers()`.
 
 #### Top Cut (Playoff)
 
 If the tournament has a top cut configured:
 
-9. **Start Playoff** — After Swiss rounds finish, organizer starts the single-elimination bracket. Calls `swisstools.StartPlayoff(topN)` which seeds the top N players by Swiss standings into a bracket (seed 1 vs seed N, seed 2 vs seed N-1, etc.).
-10. **View Playoff Bracket** — The bracket is displayed showing all rounds, seeds, and matchups. Current round pairings via `swisstools.GetPlayoffRound()`, historical via `GetPlayoffRoundByNumber()`.
-11. **Enter Playoff Results** — Organizer enters game results for each playoff match. Calls `swisstools.AddPlayoffResult()`. Draws are not allowed — one player must advance.
-12. **Advance Playoff Round** — Calls `swisstools.NextPlayoffRound()` which validates results, determines winners, and either pairs the next round or finishes the playoff.
-13. **Playoff Complete** — When the final match is decided, the playoff auto-finishes. The tournament status transitions to Finished.
+10. **Start Playoff** — After Swiss rounds finish, organizer starts the single-elimination bracket. Calls `swisstools.StartPlayoff(topN)` which seeds the top N players by Swiss standings into a bracket (seed 1 vs seed N, seed 2 vs seed N-1, etc.).
+11. **View Playoff Bracket** — The bracket is displayed showing all rounds, seeds, and matchups. Current round pairings via `swisstools.GetPlayoffRound()`, historical via `GetPlayoffRoundByNumber()`.
+12. **Enter Playoff Results** — Organizer enters game results for each playoff match. Calls `swisstools.AddPlayoffResult()`. Draws are not allowed — one player must advance.
+13. **Advance Playoff Round** — Calls `swisstools.NextPlayoffRound()` which validates results, determines winners, and either pairs the next round or finishes the playoff.
+14. **Playoff Complete** — When the final match is decided, the playoff auto-finishes. The tournament status transitions to Finished.
 
 ### 4.6 Player Self-Service During Tournament
 
@@ -383,7 +388,9 @@ CREATE INDEX idx_matches_head_to_head ON matches (player_user_id, opponent_user_
 - **`ends_at` is authoritative; there is deliberately no stored "remaining" column.** Pausing stamps `paused_at` and resuming pushes `ends_at` forward by the paused interval, which leaves one value to reason about and makes overtime fall out as a negative `ends_at - now` instead of needing its own state. `ends_at` is computed from the database's `now()` rather than the app server's, so the clock is anchored to the same clock that later serves it and the pause/resume arithmetic can stay in SQL.
 - **Roles** are stored as a PostgreSQL text array for simplicity.
 - **top_cut:** Stored in the tournaments table so the UI knows whether to offer the "Start Playoff" action after Swiss rounds complete.
-- **matches / tournament_results (the statistics projection):** `engine_state` is opaque to SQL, so no cross-tournament question — a career record, a head-to-head tally — can be expressed as a query against it. These two tables are a normalized *read model* derived from that blob when a tournament reaches `finished`, written inside the same transaction that sets the status (see `engine.WithTournamentEngine`), which is the only code path that reaches `finished`. They are derived and disposable: `engine_state` stays authoritative and `openswiss backfill-results --force` rebuilds them. Because `finished` is terminal, the projection is append-only and never needs invalidating while the tournament exists; the one way it goes away is the tournament being deleted, which cascades both tables (see 6.3). That cascade is the whole mechanism by which a deleted tournament disappears from every player's statistics — because career totals are aggregated per request rather than stored, there is nothing else to update.
+- **matches / tournament_results (the statistics projection):** `engine_state` is opaque to SQL, so no cross-tournament question — a career record, a head-to-head tally — can be expressed as a query against it. These two tables are a normalized *read model* derived from that blob when a tournament reaches `finished`, written inside the same transaction that sets the status (see `engine.WithTournamentEngine`), which is the only code path that reaches `finished`. They are derived and disposable: `engine_state` stays authoritative and `openswiss backfill-results --force` rebuilds them. The projection is written on the transition to `finished` and rewritten whenever a result in an already-projected tournament is corrected (see the next note); it is otherwise never touched. The one way it goes away is the tournament being deleted, which cascades both tables (see 6.3). That cascade is the whole mechanism by which a deleted tournament disappears from every player's statistics — because career totals are aggregated per request rather than stored, there is nothing else to update.
+- **A correction clears and rebuilds the projection rather than patching it.** `results.Project` inserts with `ON CONFLICT ... DO NOTHING`, which is what makes the finish path idempotent — but it also means projecting over existing rows would silently keep the stale ones, so a corrected result would never reach the statistics pages. `engine.ReprojectResults` therefore runs `results.Clear` first and then rebuilds from `engine_state`, in the same transaction as the engine mutation. That is the same clear-then-rebuild `openswiss backfill-results --force` performs, which is the point: the live correction path and the backfill path call the same three primitives (`results.Clear`, `results.BuildRows`, `results.Project`), so running the backfill after a correction is a no-op rather than a second opinion. Rebuilding is also what keeps `final_rank` honest — a correction can reorder players who did not play the corrected match, and their rows have to move too. The rebuild runs whenever the tournament is `finished` **or** `playoff`, because a tournament in `playoff` already has its Swiss projection: finishing the Swiss rounds passes through `finished` before `StartPlayoff` moves it on.
+
 - **Two rows per match:** `matches` stores each match twice, once from each player's point of view (a bye once). This keeps every query symmetric — head-to-head is `WHERE player_user_id = $1 GROUP BY opponent_user_id` with no need to check both sides of a pairing and swap columns. Both rows carry `tournament_id`, so deleting a tournament can never leave an orphaned half-match.
 - **`opponent_reg_id` is `ON DELETE SET NULL`, unlike `player_reg_id`:** deleting a user cascades to their registrations. If the opponent reference cascaded too, removing one account would delete the mirrored rows belonging to *other* players and silently rewrite the stats of accounts that still exist. Instead the opponent keeps the row and falls back to the preserved `opponent_name`.
 
@@ -438,6 +445,8 @@ Creating a tournament requires the global `organizer` role. Once it exists, acce
 | POST | `/tournaments/{id}/open-registration` | Co-organizer | Open registration |
 | POST | `/tournaments/{id}/start` | Co-organizer | Start tournament (lock reg, pair round 1) |
 | POST | `/tournaments/{id}/results` | Judge | Submit match results for current round |
+| GET | `/tournaments/{id}/rounds/{round}/edit` | Co-organizer | Correction form for one round's recorded results. `?playoff=1` for a bracket round; `round` is 1-based in both cases. |
+| POST | `/tournaments/{id}/rounds/{round}/edit` | Co-organizer | Apply corrections. Only matches whose posted values differ from the stored ones are written, so submitting an untouched form is a no-op. Pairings are never changed (see 4.5). |
 | POST | `/tournaments/{id}/next-round` | Co-organizer | Advance to next round |
 | POST | `/tournaments/{id}/re-pair` | Co-organizer | Re-pair current round |
 | POST | `/tournaments/{id}/round-timer/start` | Judge | Start or restart the round clock. Form field: `minutes` (1–600). Restarting over a running timer overwrites it. |
@@ -550,6 +559,7 @@ so its counts intentionally do not sum to the career match total.
 | GET | `/api/v1/tournaments/{id}/rounds/current` | Public | Get current round pairings |
 | GET | `/api/v1/tournaments/{id}/rounds/{round}` | Public | Get specific round pairings/results |
 | POST | `/api/v1/tournaments/{id}/rounds/current/results` | Judge | Submit match results (batch) |
+| POST | `/api/v1/tournaments/{id}/rounds/{round}/results` | Co-organizer | Correct results in a completed round (batch, same body as above). `400` on an empty batch. |
 | POST | `/api/v1/tournaments/{id}/rounds/next` | Co-organizer | Advance to next round |
 | GET | `/api/v1/tournaments/{id}/round-timer` | Public | Current round clock. This is what the tournament page polls. |
 | POST | `/api/v1/tournaments/{id}/round-timer` | Judge | `{"minutes": N}` starts/restarts; `{"action": "pause"\|"resume"}` freezes/continues. |
@@ -608,6 +618,7 @@ pins the header.
 | GET | `/api/v1/tournaments/{id}/playoff` | Public | Get playoff bracket state |
 | GET | `/api/v1/tournaments/{id}/playoff/rounds/current` | Public | Get current playoff round |
 | POST | `/api/v1/tournaments/{id}/playoff/rounds/current/results` | Judge | Submit playoff results |
+| POST | `/api/v1/tournaments/{id}/playoff/rounds/{round}/results` | Co-organizer | Correct results in a bracket round the playoff has already advanced past, including a finished one. `round` is 1-based here, matching the Swiss endpoints and `matches.round`. A drawn result is refused. |
 | POST | `/api/v1/tournaments/{id}/playoff/rounds/next` | Co-organizer | Advance playoff round |
 
 #### Staff
@@ -772,10 +783,15 @@ openswiss/
 │   ├── auth/                    # Authentication, sessions, middleware, API key validation
 │   ├── db/                      # Database connection, queries
 │   ├── engine/                  # swisstools wrapper (load/mutate/save pattern)
+│   │   ├── amend.go             # Result corrections, shared by web and REST
+│   │   ├── engine.go            # WithTournamentEngine, projection hooks
+│   │   └── round.go             # Which round is live
+│   ├── results/                 # Statistics projection (build / write / clear)
 │   ├── handlers/                # HTTP handlers organized by domain
 │   │   ├── admin.go
 │   │   ├── auth.go
 │   │   ├── player.go
+│   │   ├── round_edit.go        # Correcting results in a completed round
 │   │   └── tournament.go
 │   ├── api/                     # REST API handlers (JSON)
 │   │   ├── tournaments.go
@@ -790,6 +806,7 @@ openswiss/
 ├── migrations/                  # SQL migration files
 ├── templates/                   # Go HTML templates (embedded into the binary)
 │   ├── layouts/
+│   ├── partials/                # {{define}} blocks shared between pages
 │   └── pages/
 ├── static/                      # CSS, JS (minimal), favicon (embedded into the binary)
 ├── go.mod
@@ -819,6 +836,8 @@ All previously identified library gaps have been resolved. Key additions used by
 | Playoff results | `AddPlayoffResult(id, wins, losses, draws int) error` | Draws recorded but one player must have more wins |
 | Playoff advance | `NextPlayoffRound() error` | Validates results, pairs winners or finishes |
 | Playoff state | `GetPlayoff() *Playoff`, `GetPlayoffStatus() string` | `none`, `in_progress`, `finished` |
+| Result corrections (v0.6.0) | `SetResult(round, id, wins, losses, draws int) error`, `RecomputeStandings() error`, `SetPlayoffResult(round, id, wins, losses, draws int) error` | `SetResult` writes into any 1-based Swiss round, including a completed one, and does not touch cumulative stats; `RecomputeStandings` zeroes every player's `Points`/`Wins`/`Losses`/`Draws`/`GameWins`/`GameLosses`/`GameDraws` and replays the completed rounds (`1..currentRound-1`, plus the current round once finished), preserving identity and metadata. `SetPlayoffResult` takes a 0-based bracket index and works after the playoff has finished. None of the three changes pairings or bracket structure. |
+| Manual pairing modification (v0.5.0) | `SwapPlayers`, `SetPairing`, `RemovePairing`, and the `*Playoff*` variants | Current round only. **Not yet used by OpenSwiss.** Note that v0.5.0 also made `UpdatePlayerStandings()` reject a round in which any active player is unpaired, which is why adding a late entry mid-round currently blocks the round advance (openswiss#9). |
 | Persistence | `DumpTournament()` / `LoadTournament()` | Includes playoff state when present |
 
 ---

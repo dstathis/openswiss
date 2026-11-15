@@ -6,7 +6,7 @@ import "embed"
 // without bundling the templates/ tree alongside it — important for k8s and
 // for distroless / scratch container images.
 //
-//go:embed templates/layouts/*.html templates/pages/*.html
+//go:embed templates/layouts/*.html templates/partials/*.html templates/pages/*.html
 var templateFS embed.FS
 
 // staticFS holds CSS and other static assets served under /static/.

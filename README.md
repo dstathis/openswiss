@@ -10,6 +10,7 @@ A web application for running Swiss-system tournaments. Built with Go, PostgreSQ
 - **Round timer** — A shared round clock at the top of a live tournament page, set and started by any staff member down to Judge. Pause/resume, restart, or clear it; past time it counts *up* in red, because a round does not end at time. It keeps itself current without a page reload, and nothing is displayed until someone starts it
 - **Live standings** — Real-time standings with tiebreakers (opponent match win %, game win %, opponent game win %). Players who drop are shown at the position their points earned them, flagged as dropped
 - **Player statistics** — A public page per player at `/players/{name}` (`/stats` goes to your own): career record, per-tournament finishes, full match history, and head-to-head records
+- **Result corrections** — Fix a result entered wrongly in a round that is already complete, during the event or after it is over; standings, tiebreakers, final ranks and every affected player's career statistics follow. Pairings never change — those matches really were played between those people — so correcting round 1 does not re-pair round 2, and correcting a semifinal does not rebuild the final. Co-organizer tier
 - **Playoff brackets** — Top-cut single elimination playoffs
 - **Tournament deletion** — Tournament admins can delete an event at any stage; the delete cascades to registrations, staff, and results, so it also disappears from every participant's statistics. Deleting one that has already started requires the global `admin` role, and the web form makes you type a confirmation phrase. There is no undo
 - **OTR export** — Export tournament results in Open Tournament Results v1 format
@@ -102,7 +103,7 @@ internal/
   api/               # REST API handlers
   auth/              # Password hashing, session/API key generation
   db/                # Database access layer
-  engine/            # swisstools engine wrapper
+  engine/            # swisstools engine wrapper, plus result corrections (amend.go)
   export/            # OTR export
   handlers/          # Web UI handlers
   middleware/        # Recover, RealIP, RequestID, CSRF, rate limit, auth, etc.
@@ -110,6 +111,7 @@ internal/
   results/           # Derives the statistics projection from engine state
 migrations/          # SQL migrations (embedded into the binary)
 templates/           # HTML templates (embedded into the binary)
+  partials/          #   {{define}} blocks shared between pages (e.g. the result table)
 static/              # CSS and JS (embedded into the binary)
   app.js             #   Theme toggle, nav, CSRF injection, confirm-on-submit
   round-timer.js     #   Round clock: ticks locally, polls for start/pause/clear
@@ -204,6 +206,19 @@ cached response would freeze the clock until a manual refresh. Controlling the c
 | `POST /api/v1/tournaments/{id}/round-timer` | `{"action": "pause"}` | Freeze the clock |
 | `POST /api/v1/tournaments/{id}/round-timer` | `{"action": "resume"}` | Continue, adding back the paused interval |
 | `DELETE /api/v1/tournaments/{id}/round-timer` | — | Clear the clock |
+
+Correcting a result in a round that is already complete needs the Co-organizer tier, a step above the
+Judge tier that submits live results — on a finished tournament a correction rewrites the public
+career statistics of everyone who attended:
+
+| Endpoint | Body | Effect |
+|----------|------|--------|
+| `POST /api/v1/tournaments/{id}/rounds/{round}/results` | `{"results": [{"player_id": 3, "wins": 0, "losses": 2, "draws": 0}]}` | Correct a completed Swiss round and recompute standings |
+| `POST /api/v1/tournaments/{id}/playoff/rounds/{round}/results` | same | Correct a bracket round, including a finished one |
+
+`round` is 1-based for both. Neither endpoint changes pairings or bracket structure: a correction that
+flips a semifinal leaves the final recording the two players who actually played it. A drawn playoff
+result is refused, since one player has to advance.
 
 See [SPEC.md](SPEC.md) for the full API reference.
 

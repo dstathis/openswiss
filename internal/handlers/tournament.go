@@ -32,6 +32,19 @@ type resolvedPairing struct {
 	PlayerBWins int
 	Draws       int
 	IsBye       bool
+
+	// Recorded reports that the pairing holds a real result rather than the
+	// engine's "not played yet" sentinel. The display values above clamp that
+	// sentinel to 0, so this is the only way to tell 0-0-0 from unplayed.
+	Recorded bool
+
+	// Editable and Note drive the shared result table template: Editable gates
+	// the three result inputs, and Note is what replaces them when it is false.
+	// The caller sets them, because the same pairing is editable on the
+	// live-round form and not on the correction page for a round whose result
+	// was never entered.
+	Editable bool
+	Note     string
 }
 
 func resolvePairings(eng *swisstools.Tournament, pairings []swisstools.Pairing) []resolvedPairing {
@@ -44,6 +57,15 @@ func resolvePairings(eng *swisstools.Tournament, pairings []swisstools.Pairing) 
 			PlayerBWins: max(p.PlayerBWins(), 0),
 			Draws:       max(p.Draws(), 0),
 			IsBye:       p.PlayerB() == swisstools.BYE_OPPONENT_ID,
+			Recorded: p.PlayerAWins() != swisstools.UNINITIALIZED_RESULT &&
+				p.PlayerBWins() != swisstools.UNINITIALIZED_RESULT &&
+				p.Draws() != swisstools.UNINITIALIZED_RESULT,
+		}
+		// A bye is scored by the engine at pairing time and has nothing to
+		// enter; everything else is editable on the live-round form.
+		rp.Editable = !rp.IsBye
+		if rp.IsBye {
+			rp.Note = "Bye"
 		}
 		if player, ok := eng.GetPlayerById(p.PlayerA()); ok {
 			rp.PlayerAName = player.Name
@@ -354,9 +376,11 @@ func (h *TournamentHandler) manageData(r *http.Request, t *models.Tournament, ti
 	var timer *models.RoundTimer
 	var live engine.LiveRound
 	var roundIsLive bool
+	var rounds []RoundLink
 	if len(t.EngineState) > 0 {
 		eng, err := swisstools.LoadTournament(t.EngineState)
 		if err == nil {
+			rounds = roundLinks(&eng)
 			// GetFinalStandings, not GetStandings: dropped players are shown
 			// at the position their points earned them, so this page and a
 			// player's own statistics never disagree about where they finished.
@@ -379,6 +403,13 @@ func (h *TournamentHandler) manageData(r *http.Request, t *models.Tournament, ti
 		"PlayoffStatus":   playoffStatus,
 		"PlayoffPairings": playoffPairings,
 		"IsAdmin":         tier == models.TierAdmin,
+
+		// Round history, for correcting a result in a round that is already
+		// complete. Co-organizer because on a finished tournament a correction
+		// rewrites the public career statistics of everyone who attended, so
+		// the control never renders for someone who would only get a 403.
+		"Rounds":   rounds,
+		"CanAmend": tier.AtLeast(models.TierCoOrganizer),
 
 		// The timer controls live only on this page. RoundIsLive gates them,
 		// since a tournament between rounds has nothing to time.

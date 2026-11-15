@@ -220,6 +220,8 @@ func runServe(_ []string) {
 			r.Post("/tournaments/{id}/delete", tournamentH.Delete)
 			r.Post("/tournaments/{id}/start", tournamentH.Start)
 			r.Post("/tournaments/{id}/results", tournamentH.SubmitResults)
+			r.Get("/tournaments/{id}/rounds/{round}/edit", tournamentH.EditRoundPage)
+			r.Post("/tournaments/{id}/rounds/{round}/edit", tournamentH.AmendRound)
 			r.Post("/tournaments/{id}/next-round", tournamentH.NextRound)
 			r.Post("/tournaments/{id}/round-timer/start", tournamentH.StartRoundTimer)
 			r.Post("/tournaments/{id}/round-timer/pause", tournamentH.PauseRoundTimer)
@@ -312,10 +314,12 @@ func runServe(_ []string) {
 
 			r.Post("/tournaments/{id}/rounds/current/results", roundsAPI.SubmitResults)
 			r.Post("/tournaments/{id}/rounds/next", roundsAPI.NextRound)
+			r.Post("/tournaments/{id}/rounds/{round}/results", roundsAPI.AmendResults)
 
 			r.Post("/tournaments/{id}/playoff/start", playoffAPI.Start)
 			r.Post("/tournaments/{id}/playoff/rounds/current/results", playoffAPI.SubmitResults)
 			r.Post("/tournaments/{id}/playoff/rounds/next", playoffAPI.NextRound)
+			r.Post("/tournaments/{id}/playoff/rounds/{round}/results", playoffAPI.AmendResults)
 
 			r.Post("/tournaments/{id}/staff", staffAPI.Grant)
 			r.Get("/tournaments/{id}/staff/search", staffAPI.Search)
@@ -423,6 +427,14 @@ func loadTemplates(tplFS fs.FS) (map[string]*template.Template, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Partials hold {{define}} blocks shared between pages -- the result table
+	// is rendered by both the manage dashboard and the round correction page.
+	// They are parsed into every page's set rather than tracked per page,
+	// which keeps adding one a matter of dropping in a file.
+	partials, err := fs.Glob(tplFS, "templates/partials/*.html")
+	if err != nil {
+		return nil, err
+	}
 	pages, err := fs.Glob(tplFS, "templates/pages/*.html")
 	if err != nil {
 		return nil, err
@@ -431,6 +443,7 @@ func loadTemplates(tplFS fs.FS) (map[string]*template.Template, error) {
 	for _, page := range pages {
 		name := path.Base(page)
 		files := append([]string{}, layouts...)
+		files = append(files, partials...)
 		files = append(files, page)
 		t, err := template.New(name).Funcs(templateFuncs()).ParseFS(tplFS, files...)
 		if err != nil {

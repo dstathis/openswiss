@@ -1,0 +1,32 @@
+{{define "result_table"}}
+<div class="table-wrap">
+    <table>
+        <thead>
+            <tr>
+                <th>Table</th>
+                <th>Player A</th>
+                <th>Player B</th>
+                <th>A Wins</th>
+                <th>B Wins</th>
+                <th>Draws</th>
+            </tr>
+        </thead>
+        <tbody>
+            {{range $i, $p := .}}
+            <tr>
+                <td>{{add $i 1}}</td>
+                <td>{{$p.PlayerAName}}</td>
+                <td>{{if $p.IsBye}}<em>BYE</em>{{else}}{{$p.PlayerBName}}{{end}}</td>
+                {{if $p.Editable}}
+                <td><input type="number" name="wins_a_{{$p.PlayerAID}}" value="{{$p.PlayerAWins}}" min="0" class="result-input"></td>
+                <td><input type="number" name="wins_b_{{$p.PlayerAID}}" value="{{$p.PlayerBWins}}" min="0" class="result-input"></td>
+                <td><input type="number" name="draws_{{$p.PlayerAID}}" value="{{$p.Draws}}" min="0" class="result-input"></td>
+                {{else}}
+                <td colspan="3"><em>{{$p.Note}}</em></td>
+                {{end}}
+            </tr>
+            {{end}}
+        </tbody>
+    </table>
+</div>
+{{end}}
