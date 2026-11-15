@@ -53,28 +53,6 @@
 
 </div>
 
-{{if .CanDelete}}
-{{/* Deliberately outside .manage-actions: this one needs a typed phrase rather
-     than a single click, and it should not sit in the same row as the buttons
-     an organizer presses every round. */}}
-<section class="danger-zone">
-    <h2>Delete Tournament</h2>
-    <p>
-        Permanently deletes <strong>{{.Tournament.Name}}</strong>, along with its registrations,
-        staff access, and every match result it recorded. Players who took part will lose this
-        event from their statistics. This cannot be undone.
-    </p>
-    {{if .DeleteError}}<p class="error">{{.DeleteError}}</p>{{end}}
-    <form method="POST" action="/tournaments/{{.Tournament.ID}}/delete" class="danger-zone-form">
-        <label for="delete-confirm">To confirm, type: <code>{{.DeleteConfirmPhrase}}</code></label>
-        <input type="text" id="delete-confirm" name="confirm" autocomplete="off" required
-            {{if .DeleteError}}aria-invalid="true" class="input-error" autofocus{{end}}
-            placeholder="{{.DeleteConfirmPhrase}}">
-        <button type="submit" class="btn btn-danger">Delete Tournament</button>
-    </form>
-</section>
-{{end}}
-
 {{/* The round clock. Controls live here rather than on the public detail page,
      which shows a read-only countdown. Any tier down to Judge may run it --
      the clock is a floor-level concern and judges are the staff on the floor.
@@ -320,5 +298,27 @@
     <button type="submit" class="btn btn-primary">Save Changes</button>
 </form>
 <script src="/static/description-preview.js" defer></script>
+{{end}}
+
+{{if .CanDelete}}
+{{/* Last on the page on purpose: this one needs a typed phrase rather than a
+     single click, and it should sit well clear of the controls an organizer
+     presses every round. */}}
+<section class="danger-zone">
+    <h2>Delete Tournament</h2>
+    <p>
+        Permanently deletes <strong>{{.Tournament.Name}}</strong>, along with its registrations,
+        staff access, and every match result it recorded. Players who took part will lose this
+        event from their statistics. This cannot be undone.
+    </p>
+    {{if .DeleteError}}<p class="error">{{.DeleteError}}</p>{{end}}
+    <form method="POST" action="/tournaments/{{.Tournament.ID}}/delete" class="danger-zone-form">
+        <label for="delete-confirm">To confirm, type: <code>{{.DeleteConfirmPhrase}}</code></label>
+        <input type="text" id="delete-confirm" name="confirm" autocomplete="off" required
+            {{if .DeleteError}}aria-invalid="true" class="input-error" autofocus{{end}}
+            placeholder="{{.DeleteConfirmPhrase}}">
+        <button type="submit" class="btn btn-danger">Delete Tournament</button>
+    </form>
+</section>
 {{end}}
 {{end}}
