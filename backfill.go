@@ -13,8 +13,9 @@ import (
 	st "github.com/dstathis/swisstools"
 )
 
-// runBackfillResults builds the statistics projection for finished
-// tournaments that predate it, or rebuilds it after a projection bug.
+// runBackfillResults builds the statistics projection for tournaments that
+// predate it, or rebuilds it after a projection bug or an engine change that
+// moves derived values.
 //
 // This is always safe to run: tournaments.engine_state remains the source of
 // truth, so the matches and tournament_results tables can be regenerated from
@@ -34,7 +35,7 @@ func runBackfillResults(args []string) {
 	defer database.Close()
 
 	ctx := context.Background()
-	ids, err := finishedTournamentIDs(ctx, database, *force)
+	ids, err := projectableTournamentIDs(ctx, database, *force)
 	if err != nil {
 		fatal("list tournaments", "err", err)
 	}
@@ -55,10 +56,16 @@ func runBackfillResults(args []string) {
 	}
 }
 
-// finishedTournamentIDs returns the finished tournaments to project. Without
-// --force, tournaments that already have rows are left alone.
-func finishedTournamentIDs(ctx context.Context, database *sql.DB, force bool) ([]int64, error) {
-	query := `SELECT t.id FROM tournaments t WHERE t.status = $1`
+// projectableTournamentIDs returns the tournaments whose projection can be
+// built. Without --force, tournaments that already have rows are left alone.
+//
+// Both 'finished' and 'playoff' qualify. A tournament in top cut already has a
+// projection, because finishing the Swiss rounds passes through 'finished' --
+// which is what writes it -- before StartPlayoff moves the status on. Selecting
+// 'finished' alone meant --force silently skipped every event mid-bracket, so
+// the one documented way to rebuild after a projection bug could not reach them.
+func projectableTournamentIDs(ctx context.Context, database *sql.DB, force bool) ([]int64, error) {
+	query := `SELECT t.id FROM tournaments t WHERE t.status IN ($1, $2)`
 	if !force {
 		query += ` AND NOT EXISTS (
 			SELECT 1 FROM tournament_results r WHERE r.tournament_id = t.id
@@ -66,7 +73,8 @@ func finishedTournamentIDs(ctx context.Context, database *sql.DB, force bool) ([
 	}
 	query += ` ORDER BY t.id`
 
-	rows, err := database.QueryContext(ctx, query, models.TournamentStatusFinished)
+	rows, err := database.QueryContext(ctx, query,
+		models.TournamentStatusFinished, models.TournamentStatusPlayoff)
 	if err != nil {
 		return nil, err
 	}

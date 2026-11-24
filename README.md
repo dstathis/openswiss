@@ -67,11 +67,13 @@ docker exec openswiss-db psql -U openswiss -c \
 |---------|--------------|
 | `openswiss serve` (default) | Run the HTTP server |
 | `openswiss migrate` | Apply pending DB migrations and exit |
-| `openswiss backfill-results` | Build the player statistics projection for finished tournaments that predate it |
+| `openswiss backfill-results` | Build the player statistics projection for tournaments that predate it, or rebuild it with `--force` |
 
 Production deploys should run `migrate` once before rolling the server, so multiple replicas don't race each other on `migrate.Up()`.
 
-`backfill-results` is only needed once, after upgrading to a version that has player statistics: it walks finished tournaments and derives their `matches` and `tournament_results` rows. Re-running it is a no-op. Pass `--force` to rebuild tournaments that already have rows, which is safe because `tournaments.engine_state` remains the source of truth.
+`backfill-results` walks tournaments that are `finished` or in `playoff` — a tournament in top cut already has a projection, because finishing the Swiss rounds passes through `finished` before the bracket starts — and derives their `matches` and `tournament_results` rows. Re-running it is a no-op.
+
+Pass `--force` to rebuild tournaments that already have rows. That is safe because `tournaments.engine_state` remains the source of truth, and it is the right move after upgrading to a swisstools release that changes a derived value: tiebreakers and ranks are recomputed from the engine on every page view, but the copies stored in `tournament_results` for the statistics pages are not, so without a rebuild the two disagree.
 
 ## Configuration
 
