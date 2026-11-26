@@ -186,3 +186,38 @@ func (a *PlayoffAPI) AmendResults(w http.ResponseWriter, r *http.Request) {
 	}
 	jsonResponse(w, http.StatusOK, map[string]string{"status": "ok"})
 }
+
+// ReplaceRound replaces a whole bracket round: who played whom and what each
+// match scored, including for a round the bracket has already advanced past and
+// one in a finished playoff.
+//
+// The bracket itself is never rebuilt — later rounds keep the players who
+// actually played them — and byes are not supported in the playoff. round is
+// 1-based here, matching the Swiss endpoints and matches.round.
+func (a *PlayoffAPI) ReplaceRound(w http.ResponseWriter, r *http.Request) {
+	id, _ := strconv.ParseInt(chi.URLParam(r, "id"), 10, 64)
+	if !middleware.AuthorizeTournament(w, r, a.DB, id, models.TierCoOrganizer) {
+		return
+	}
+	round, err := strconv.Atoi(chi.URLParam(r, "round"))
+	if err != nil || round < 1 {
+		jsonError(w, http.StatusNotFound, "not found")
+		return
+	}
+
+	var batch pairingBatch
+	if err := decodeJSON(r, &batch); err != nil {
+		jsonError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	if len(batch.Pairings) == 0 {
+		jsonError(w, http.StatusBadRequest, "no pairings supplied")
+		return
+	}
+
+	if err := replaceRound(r, a.DB, id, round, true, batch.Pairings); err != nil {
+		jsonError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	jsonResponse(w, http.StatusOK, map[string]string{"status": "ok"})
+}

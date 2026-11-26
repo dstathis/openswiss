@@ -315,11 +315,13 @@ func runServe(_ []string) {
 			r.Post("/tournaments/{id}/rounds/current/results", roundsAPI.SubmitResults)
 			r.Post("/tournaments/{id}/rounds/next", roundsAPI.NextRound)
 			r.Post("/tournaments/{id}/rounds/{round}/results", roundsAPI.AmendResults)
+			r.Put("/tournaments/{id}/rounds/{round}", roundsAPI.ReplaceRound)
 
 			r.Post("/tournaments/{id}/playoff/start", playoffAPI.Start)
 			r.Post("/tournaments/{id}/playoff/rounds/current/results", playoffAPI.SubmitResults)
 			r.Post("/tournaments/{id}/playoff/rounds/next", playoffAPI.NextRound)
 			r.Post("/tournaments/{id}/playoff/rounds/{round}/results", playoffAPI.AmendResults)
+			r.Put("/tournaments/{id}/playoff/rounds/{round}", playoffAPI.ReplaceRound)
 
 			r.Post("/tournaments/{id}/staff", staffAPI.Grant)
 			r.Get("/tournaments/{id}/staff/search", staffAPI.Search)

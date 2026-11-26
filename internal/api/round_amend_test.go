@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/dstathis/openswiss/internal/db"
@@ -329,6 +330,257 @@ func TestPlayoffAPI_AmendResults_RejectsDraw(t *testing.T) {
 	rec := httptest.NewRecorder()
 	api.AmendResults(rec, r)
 
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400; body = %s", rec.Code, rec.Body.String())
+	}
+}
+
+// finishedWithPlayoff runs the Swiss rounds, then a full top-4 bracket, and
+// returns the tournament with both finished.
+func finishedWithPlayoff(t *testing.T, database *sql.DB) (*models.User, *models.Tournament) {
+	t.Helper()
+	ctx := context.Background()
+	owner, tourn := advancedTournament(t, database)
+
+	err := engine.WithTournamentEngine(ctx, database, tourn.ID,
+		func(tx *sql.Tx, tm *models.Tournament, eng *swisstools.Tournament) (string, error) {
+			for _, p := range eng.GetRound() {
+				if p.PlayerB() == swisstools.BYE_OPPONENT_ID {
+					continue
+				}
+				if err := eng.AddResult(p.PlayerA(), 2, 0, 0); err != nil {
+					return "", err
+				}
+			}
+			if err := eng.FinishTournament(); err != nil {
+				return "", err
+			}
+			return models.TournamentStatusFinished, nil
+		})
+	if err != nil {
+		t.Fatalf("finish swiss: %v", err)
+	}
+
+	err = engine.WithTournamentEngine(ctx, database, tourn.ID,
+		func(tx *sql.Tx, tm *models.Tournament, eng *swisstools.Tournament) (string, error) {
+			if err := eng.StartPlayoff(4); err != nil {
+				return "", err
+			}
+			for {
+				for _, p := range eng.GetPlayoffRound() {
+					if err := eng.AddPlayoffResult(p.PlayerA(), 2, 0, 0); err != nil {
+						return "", err
+					}
+				}
+				if err := eng.NextPlayoffRound(); err != nil {
+					return "", err
+				}
+				if eng.GetPlayoffStatus() == "finished" {
+					return models.TournamentStatusFinished, nil
+				}
+			}
+		})
+	if err != nil {
+		t.Fatalf("run playoff: %v", err)
+	}
+
+	tourn, err = db.GetTournament(ctx, database, tourn.ID)
+	if err != nil {
+		t.Fatalf("reload: %v", err)
+	}
+	return owner, tourn
+}
+
+// A whole-round replacement changes who played whom and re-scores the round.
+func TestRoundsAPI_ReplaceRound(t *testing.T) {
+	database := testDB(t)
+	owner, tourn := advancedTournament(t, database)
+	api := &RoundsAPI{DB: database}
+
+	eng, _ := swisstools.LoadTournament(tourn.EngineState)
+	round1, err := eng.GetRoundPairings(1)
+	if err != nil {
+		t.Fatalf("GetRoundPairings: %v", err)
+	}
+	if len(round1) < 2 {
+		t.Skip("need two matches to transpose")
+	}
+	round2Before := amendRoundPairings(t, tourn, 2)
+	wantB0, wantB1 := round1[1].PlayerB, round1[0].PlayerB
+
+	body := fmt.Sprintf(`{"pairings":[
+		{"player_a":%d,"player_b":%d,"wins":2,"losses":0,"draws":0},
+		{"player_a":%d,"player_b":%d,"wins":2,"losses":0,"draws":0}
+	]}`, round1[0].PlayerA, wantB0, round1[1].PlayerA, wantB1)
+
+	r := requestWithUser("PUT", "/", body, owner, map[string]string{
+		"id": strconv.FormatInt(tourn.ID, 10), "round": "1",
+	})
+	rec := httptest.NewRecorder()
+	api.ReplaceRound(rec, r)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+
+	updated, err := db.GetTournament(context.Background(), database, tourn.ID)
+	if err != nil {
+		t.Fatalf("reload: %v", err)
+	}
+	engAfter, _ := swisstools.LoadTournament(updated.EngineState)
+	after, _ := engAfter.GetRoundPairings(1)
+	if after[0].PlayerB != wantB0 || after[1].PlayerB != wantB1 {
+		t.Errorf("opponents = %d/%d, want %d/%d", after[0].PlayerB, after[1].PlayerB, wantB0, wantB1)
+	}
+	// Later rounds were played as paired, so they stand.
+	for i, b := range round2Before {
+		if amendRoundPairings(t, updated, 2)[i] != b {
+			t.Errorf("round 2 pairing %d changed", i)
+		}
+	}
+}
+
+// Judge may submit live results but not restructure a round.
+func TestRoundsAPI_ReplaceRound_JudgeForbidden(t *testing.T) {
+	database := testDB(t)
+	_, tourn := advancedTournament(t, database)
+	judge := mustStaff(t, database, tourn.ID, models.TierJudge, "apiputjudge")
+	api := &RoundsAPI{DB: database}
+
+	body := `{"pairings":[{"player_a":1,"player_b":2,"wins":2,"losses":0,"draws":0}]}`
+	r := requestWithUser("PUT", "/", body, judge, map[string]string{
+		"id": strconv.FormatInt(tourn.ID, 10), "round": "1",
+	})
+	rec := httptest.NewRecorder()
+	api.ReplaceRound(rec, r)
+
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("status = %d, want 403; body = %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestRoundsAPI_ReplaceRound_EmptyBody(t *testing.T) {
+	database := testDB(t)
+	owner, tourn := advancedTournament(t, database)
+	api := &RoundsAPI{DB: database}
+
+	r := requestWithUser("PUT", "/", `{"pairings":[]}`, owner, map[string]string{
+		"id": strconv.FormatInt(tourn.ID, 10), "round": "1",
+	})
+	rec := httptest.NewRecorder()
+	api.ReplaceRound(rec, r)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400", rec.Code)
+	}
+}
+
+// The engine's refusal must surface as a 400 naming the player, not a 500 and
+// not a half-applied round.
+func TestRoundsAPI_ReplaceRound_RejectsChangedParticipants(t *testing.T) {
+	database := testDB(t)
+	owner, tourn := advancedTournament(t, database)
+	api := &RoundsAPI{DB: database}
+
+	eng, _ := swisstools.LoadTournament(tourn.EngineState)
+	round1, _ := eng.GetRoundPairings(1)
+	if len(round1) < 2 {
+		t.Skip("need two matches")
+	}
+	before := amendRoundPairings(t, tourn, 1)
+
+	// Only one of the two matches: the other match's players go missing.
+	body := fmt.Sprintf(`{"pairings":[{"player_a":%d,"player_b":%d,"wins":2,"losses":0,"draws":0}]}`,
+		round1[0].PlayerA, round1[0].PlayerB)
+	r := requestWithUser("PUT", "/", body, owner, map[string]string{
+		"id": strconv.FormatInt(tourn.ID, 10), "round": "1",
+	})
+	rec := httptest.NewRecorder()
+	api.ReplaceRound(rec, r)
+
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400; body = %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "missing from the proposed pairings") {
+		t.Errorf("expected the engine's message, got %q", rec.Body.String())
+	}
+	updated, _ := db.GetTournament(context.Background(), database, tourn.ID)
+	for i, b := range before {
+		if amendRoundPairings(t, updated, 1)[i] != b {
+			t.Errorf("round modified despite the rejection at pairing %d", i)
+		}
+	}
+}
+
+// A bracket round can be re-partitioned, and the rounds after it keep the
+// players who actually played them.
+func TestPlayoffAPI_ReplaceRound_LeavesBracketIntact(t *testing.T) {
+	database := testDB(t)
+	ctx := context.Background()
+	owner, tourn := finishedWithPlayoff(t, database)
+	api := &PlayoffAPI{DB: database}
+
+	eng, _ := swisstools.LoadTournament(tourn.EngineState)
+	plBefore := eng.GetPlayoff()
+	roundCount := len(plBefore.Rounds)
+	finalBefore := append([]swisstools.Pairing(nil), plBefore.Rounds[roundCount-1]...)
+	semis, err := eng.GetPlayoffRoundPairings(0)
+	if err != nil {
+		t.Fatalf("GetPlayoffRoundPairings: %v", err)
+	}
+
+	// Cross the semifinalists over.
+	body := fmt.Sprintf(`{"pairings":[
+		{"player_a":%d,"player_b":%d,"wins":2,"losses":0,"draws":0},
+		{"player_a":%d,"player_b":%d,"wins":2,"losses":0,"draws":0}
+	]}`, semis[0].PlayerA, semis[1].PlayerA, semis[0].PlayerB, semis[1].PlayerB)
+
+	r := requestWithUser("PUT", "/", body, owner, map[string]string{
+		"id": strconv.FormatInt(tourn.ID, 10), "round": "1",
+	})
+	rec := httptest.NewRecorder()
+	api.ReplaceRound(rec, r)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+
+	updated, _ := db.GetTournament(ctx, database, tourn.ID)
+	if updated.Status != models.TournamentStatusFinished {
+		t.Errorf("status = %q, want finished -- a correction never changes state", updated.Status)
+	}
+	engAfter, _ := swisstools.LoadTournament(updated.EngineState)
+	plAfter := engAfter.GetPlayoff()
+	if len(plAfter.Rounds) != roundCount || !plAfter.Finished {
+		t.Errorf("bracket shape changed: %d rounds, finished=%v", len(plAfter.Rounds), plAfter.Finished)
+	}
+	for i := range finalBefore {
+		if plAfter.Rounds[len(plAfter.Rounds)-1][i] != finalBefore[i] {
+			t.Errorf("final pairing %d changed by a semifinal re-partition", i)
+		}
+	}
+	newSemis, _ := engAfter.GetPlayoffRoundPairings(0)
+	if newSemis[0].PlayerB != semis[1].PlayerA {
+		t.Errorf("semifinal 0 opponent = %d, want %d", newSemis[0].PlayerB, semis[1].PlayerA)
+	}
+}
+
+// Byes have no meaning in a bracket, so the engine refuses one.
+func TestPlayoffAPI_ReplaceRound_RejectsBye(t *testing.T) {
+	database := testDB(t)
+	owner, tourn := finishedWithPlayoff(t, database)
+	api := &PlayoffAPI{DB: database}
+
+	eng, _ := swisstools.LoadTournament(tourn.EngineState)
+	semis, _ := eng.GetPlayoffRoundPairings(0)
+
+	body := fmt.Sprintf(`{"pairings":[
+		{"player_a":%d,"player_b":-1,"wins":2,"losses":0,"draws":0},
+		{"player_a":%d,"player_b":%d,"wins":2,"losses":0,"draws":0}
+	]}`, semis[0].PlayerA, semis[1].PlayerA, semis[1].PlayerB)
+
+	r := requestWithUser("PUT", "/", body, owner, map[string]string{
+		"id": strconv.FormatInt(tourn.ID, 10), "round": "1",
+	})
+	rec := httptest.NewRecorder()
+	api.ReplaceRound(rec, r)
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("status = %d, want 400; body = %s", rec.Code, rec.Body.String())
 	}

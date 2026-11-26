@@ -313,3 +313,104 @@ func amendRound(r *http.Request, database *sql.DB, tournamentID int64, round int
 			return "", nil
 		})
 }
+
+type pairingBatch struct {
+	Pairings []pairingEntry `json:"pairings"`
+}
+
+type pairingEntry struct {
+	PlayerA int `json:"player_a"`
+	PlayerB int `json:"player_b"`
+	Wins    int `json:"wins"`
+	Losses  int `json:"losses"`
+	Draws   int `json:"draws"`
+}
+
+// ReplaceRound replaces a whole Swiss round: who played whom and what each
+// match scored. It is a PUT on the round resource that ListRound GETs, because
+// it replaces that resource rather than patching part of it.
+//
+// A round is re-partitioned, not re-populated: the engine refuses a body whose
+// participant set or bye count differs from the round being replaced, and
+// leaves the round untouched when it does. Later rounds are never re-paired.
+//
+// Co-organizer rather than Judge, like the result corrections: on a finished
+// tournament this rewrites the public career statistics of everyone who
+// attended.
+func (a *RoundsAPI) ReplaceRound(w http.ResponseWriter, r *http.Request) {
+	id, _ := strconv.ParseInt(chi.URLParam(r, "id"), 10, 64)
+	if !middleware.AuthorizeTournament(w, r, a.DB, id, models.TierCoOrganizer) {
+		return
+	}
+	round, err := strconv.Atoi(chi.URLParam(r, "round"))
+	if err != nil || round < 1 {
+		jsonError(w, http.StatusNotFound, "not found")
+		return
+	}
+
+	var batch pairingBatch
+	if err := decodeJSON(r, &batch); err != nil {
+		jsonError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	if len(batch.Pairings) == 0 {
+		jsonError(w, http.StatusBadRequest, "no pairings supplied")
+		return
+	}
+
+	if err := replaceRound(r, a.DB, id, round, false, batch.Pairings); err != nil {
+		jsonError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	jsonResponse(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+// replaceRound applies a whole-round replacement and rebuilds the statistics
+// projection when the tournament already has one. Shared by the Swiss and
+// playoff endpoints, and it calls the same internal/engine functions as the web
+// form, so the two surfaces cannot disagree about what a re-partition does or
+// about logging it.
+func replaceRound(r *http.Request, database *sql.DB, tournamentID int64, round int, playoff bool, entries []pairingEntry) error {
+	rows := make([]engine.Repairing, len(entries))
+	for i, e := range entries {
+		rows[i] = engine.Repairing{
+			PlayerAID: e.PlayerA,
+			PlayerBID: e.PlayerB,
+			Wins:      e.Wins,
+			Losses:    e.Losses,
+			Draws:     e.Draws,
+		}
+	}
+	var actorID int64
+	if u := middleware.GetUser(r.Context()); u != nil {
+		actorID = u.ID
+	}
+	correction := engine.Correction{
+		TournamentID: tournamentID,
+		Round:        round,
+		ActorUserID:  actorID,
+	}
+
+	return engine.WithTournamentEngine(r.Context(), database, tournamentID,
+		func(tx *sql.Tx, t *models.Tournament, eng *swisstools.Tournament) (string, error) {
+			var err error
+			if playoff {
+				err = engine.RepairPlayoffRound(eng, correction, rows)
+			} else {
+				err = engine.RepairSwissRound(eng, correction, rows)
+			}
+			if err != nil {
+				return "", err
+			}
+			// A tournament in 'playoff' has a projection too: finishing the
+			// Swiss rounds passes through 'finished' before StartPlayoff moves
+			// it on.
+			if t.Status == models.TournamentStatusFinished || t.Status == models.TournamentStatusPlayoff {
+				if err := engine.ReprojectResults(r.Context(), tx, t, eng); err != nil {
+					return "", err
+				}
+			}
+			// A correction never moves a tournament between states.
+			return "", nil
+		})
+}

@@ -390,3 +390,108 @@ func TestCorrectionReprojectionIsStable(t *testing.T) {
 		}
 	}
 }
+
+// repairRound re-partitions a round the way the handlers and the REST endpoint
+// do: replace inside WithTournamentEngine, then rebuild the projection in the
+// same transaction when the tournament already has one.
+func repairRound(t *testing.T, database *sql.DB, tournamentID int64, round int, rows []Repairing) {
+	t.Helper()
+	ctx := context.Background()
+	err := WithTournamentEngine(ctx, database, tournamentID,
+		func(tx *sql.Tx, tr *models.Tournament, eng *st.Tournament) (string, error) {
+			if err := RepairSwissRound(eng, Correction{TournamentID: tr.ID, Round: round}, rows); err != nil {
+				return "", err
+			}
+			if tr.Status == models.TournamentStatusFinished || tr.Status == models.TournamentStatusPlayoff {
+				if err := ReprojectResults(ctx, tx, tr, eng); err != nil {
+					return "", err
+				}
+			}
+			return "", nil
+		})
+	if err != nil {
+		t.Fatalf("repair round %d: %v", round, err)
+	}
+}
+
+func opponentRegFor(t *testing.T, database *sql.DB, tournamentID, regID int64, round int) int64 {
+	t.Helper()
+	var opp int64
+	err := database.QueryRow(
+		`SELECT opponent_reg_id FROM matches
+		 WHERE tournament_id = $1 AND player_reg_id = $2 AND round = $3 AND NOT playoff`,
+		tournamentID, regID, round).Scan(&opp)
+	if err != nil {
+		t.Fatalf("read opponent for reg %d: %v", regID, err)
+	}
+	return opp
+}
+
+// Re-partitioning a round has to rewrite the opponents recorded in `matches`,
+// because those rows are the only thing head-to-head records are built from.
+func TestRepartitionReprojectsOpponents(t *testing.T) {
+	database := testDB(t)
+	tourn, _ := finishedTournament(t, database, "repart", 4)
+
+	eng, err := st.LoadTournament(tourn.EngineState)
+	if err != nil {
+		t.Fatalf("load engine: %v", err)
+	}
+	round1, err := eng.GetRoundPairings(1)
+	if err != nil {
+		t.Fatalf("GetRoundPairings: %v", err)
+	}
+	if len(round1) != 2 {
+		t.Fatalf("expected 2 pairings, got %d", len(round1))
+	}
+
+	a0, b0 := round1[0].PlayerA, round1[0].PlayerB
+	a1, b1 := round1[1].PlayerA, round1[1].PlayerB
+	regA0 := regIDFor(t, database, tourn.ID, a0)
+	regB0 := regIDFor(t, database, tourn.ID, b0)
+	regB1 := regIDFor(t, database, tourn.ID, b1)
+
+	if got := opponentRegFor(t, database, tourn.ID, regA0, 1); got != regB0 {
+		t.Fatalf("fixture: A0's opponent = %d, want %d", got, regB0)
+	}
+	resultsBefore := countRows(t, database, `SELECT count(*) FROM tournament_results WHERE tournament_id = $1`, tourn.ID)
+	matchesBefore := countRows(t, database, `SELECT count(*) FROM matches WHERE tournament_id = $1`, tourn.ID)
+
+	// Transpose the two player Bs, keeping every player's record identical so
+	// only the opponents move.
+	repairRound(t, database, tourn.ID, 1, []Repairing{
+		{PlayerAID: a0, PlayerBID: b1, Wins: 2, Losses: 0, Draws: 0},
+		{PlayerAID: a1, PlayerBID: b0, Wins: 2, Losses: 0, Draws: 0},
+	})
+
+	if got := opponentRegFor(t, database, tourn.ID, regA0, 1); got != regB1 {
+		t.Errorf("A0's recorded opponent = %d, want %d after the transposition", got, regB1)
+	}
+	// The mirrored row moved too, or head-to-head would disagree with itself.
+	if got := opponentRegFor(t, database, tourn.ID, regB1, 1); got != regA0 {
+		t.Errorf("B1's recorded opponent = %d, want %d", got, regA0)
+	}
+
+	// Clear-then-rebuild, not insert-over-the-top.
+	if got := countRows(t, database, `SELECT count(*) FROM tournament_results WHERE tournament_id = $1`, tourn.ID); got != resultsBefore {
+		t.Errorf("tournament_results count changed: %d -> %d", resultsBefore, got)
+	}
+	if got := countRows(t, database, `SELECT count(*) FROM matches WHERE tournament_id = $1`, tourn.ID); got != matchesBefore {
+		t.Errorf("matches count changed: %d -> %d", matchesBefore, got)
+	}
+
+	// And re-projecting again is a no-op, which is what keeps
+	// `backfill-results --force` honest after a re-partition.
+	ctx := context.Background()
+	before := opponentRegFor(t, database, tourn.ID, regA0, 1)
+	err = WithTournamentEngine(ctx, database, tourn.ID,
+		func(tx *sql.Tx, tr *models.Tournament, e *st.Tournament) (string, error) {
+			return "", ReprojectResults(ctx, tx, tr, e)
+		})
+	if err != nil {
+		t.Fatalf("reproject: %v", err)
+	}
+	if got := opponentRegFor(t, database, tourn.ID, regA0, 1); got != before {
+		t.Errorf("re-projection was not stable: %d -> %d", before, got)
+	}
+}

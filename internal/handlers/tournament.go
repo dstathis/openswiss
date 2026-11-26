@@ -33,16 +33,10 @@ type resolvedPairing struct {
 	Draws       int
 	IsBye       bool
 
-	// Recorded reports that the pairing holds a real result rather than the
-	// engine's "not played yet" sentinel. The display values above clamp that
-	// sentinel to 0, so this is the only way to tell 0-0-0 from unplayed.
-	Recorded bool
-
-	// Editable and Note drive the shared result table template: Editable gates
-	// the three result inputs, and Note is what replaces them when it is false.
-	// The caller sets them, because the same pairing is editable on the
-	// live-round form and not on the correction page for a round whose result
-	// was never entered.
+	// Editable and Note drive the result table template: Editable gates the
+	// three result inputs, and Note is what replaces them when it is false. A
+	// bye is the only case on the live-round form; the round correction page
+	// builds its own rows (see editRow) because it can also change the players.
 	Editable bool
 	Note     string
 }
@@ -57,9 +51,6 @@ func resolvePairings(eng *swisstools.Tournament, pairings []swisstools.Pairing) 
 			PlayerBWins: max(p.PlayerBWins(), 0),
 			Draws:       max(p.Draws(), 0),
 			IsBye:       p.PlayerB() == swisstools.BYE_OPPONENT_ID,
-			Recorded: p.PlayerAWins() != swisstools.UNINITIALIZED_RESULT &&
-				p.PlayerBWins() != swisstools.UNINITIALIZED_RESULT &&
-				p.Draws() != swisstools.UNINITIALIZED_RESULT,
 		}
 		// A bye is scored by the engine at pairing time and has nothing to
 		// enter; everything else is editable on the live-round form.

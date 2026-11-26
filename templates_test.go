@@ -867,11 +867,11 @@ func TestPlayerStatsEscapesOpponentNamesInLinks(t *testing.T) {
 	}
 }
 
-// editablePairing mirrors the display fields the shared result table template
+// livePairing mirrors the display fields the live-round result table partial
 // reads off handlers' resolvedPairing, which is unexported. Templates are
 // duck-typed, so a local struct with the same field names exercises the real
 // partial.
-type editablePairing struct {
+type livePairing struct {
 	PlayerAID   int
 	PlayerBID   int
 	PlayerAName string
@@ -880,19 +880,41 @@ type editablePairing struct {
 	PlayerBWins int
 	Draws       int
 	IsBye       bool
-	Recorded    bool
 	Editable    bool
 	Note        string
 }
 
-type editableRoundData struct {
-	Number   int
-	Playoff  bool
-	Label    string
-	Pairings []editablePairing
+// editRowData and editRoundData mirror handlers' editRow / editableRound, the
+// round correction page's own row type. It differs from the live-round partial
+// because its players are selectable, which is the whole feature.
+type editRowData struct {
+	Index       int
+	PlayerAID   int
+	PlayerBID   int
+	PlayerAName string
+	PlayerBName string
+	PlayerAWins int
+	PlayerBWins int
+	Draws       int
+	IsBye       bool
+	Editable    bool
+	Note        string
 }
 
-func roundEditData(round editableRoundData, finished, advanced bool) map[string]interface{} {
+type participantData struct {
+	ID   int
+	Name string
+}
+
+type editRoundData struct {
+	Number       int
+	Playoff      bool
+	Label        string
+	Rows         []editRowData
+	Participants []participantData
+}
+
+func roundEditData(round editRoundData, finished, advanced bool) map[string]interface{} {
 	return map[string]interface{}{
 		"User":               nil,
 		"Tournament":         &models.Tournament{ID: 1, Name: "Test Cup", Status: models.TournamentStatusInProgress},
@@ -902,37 +924,74 @@ func roundEditData(round editableRoundData, finished, advanced bool) map[string]
 	}
 }
 
-// The shared partial renders inputs for a correctable match and the row's note
-// instead for one that cannot be corrected.
-func TestRoundEdit_EditableAndNonEditableRows(t *testing.T) {
-	html := renderPage(t, "round_edit.html", roundEditData(editableRoundData{
+// threePlayerRound is a correctable round: one real match with a result, one
+// bye, and a third player available to be selected into either.
+func threePlayerRound() editRoundData {
+	return editRoundData{
 		Number: 1,
 		Label:  "Round 1",
-		Pairings: []editablePairing{
-			{PlayerAID: 1, PlayerBID: 2, PlayerAName: "Alice", PlayerBName: "Bob",
-				PlayerAWins: 2, PlayerBWins: 1, Draws: 0, Recorded: true, Editable: true},
-			{PlayerAID: 3, PlayerBID: -1, PlayerAName: "Carol",
-				IsBye: true, Recorded: true, Note: "Bye"},
-			{PlayerAID: 4, PlayerBID: 5, PlayerAName: "Dave", PlayerBName: "Erin",
-				Note: "Not entered yet"},
+		Rows: []editRowData{
+			{Index: 0, PlayerAID: 1, PlayerBID: 2, PlayerAName: "Alice", PlayerBName: "Bob",
+				PlayerAWins: 2, PlayerBWins: 1, Draws: 0, Editable: true},
+			{Index: 1, PlayerAID: 3, PlayerBID: -1, PlayerAName: "Carol", IsBye: true, Note: "Bye"},
 		},
-	}, false, true))
+		Participants: []participantData{{1, "Alice"}, {2, "Bob"}, {3, "Carol"}},
+	}
+}
 
-	// The editable row is prefilled from the stored result.
+// Every slot is a dropdown of the round's participants with the current
+// occupant selected -- that is what makes a re-partition expressible at all.
+func TestRoundEdit_SlotsAreSelectableFromParticipants(t *testing.T) {
+	html := renderPage(t, "round_edit.html", roundEditData(threePlayerRound(), false, true))
+
 	for _, want := range []string{
-		`name="wins_a_1" value="2"`,
-		`name="wins_b_1" value="1"`,
-		`name="draws_1" value="0"`,
-		"Alice", "Bob",
+		`name="pair_a_0"`,
+		`name="pair_b_0"`,
+		// The bye row still offers its player slot, so the bye can be moved.
+		`name="pair_a_1"`,
+		`<option value="1" selected>Alice</option>`,
+		`<option value="2" selected>Bob</option>`,
+		`<option value="3" selected>Carol</option>`,
 	} {
 		if !strings.Contains(html, want) {
 			t.Errorf("page missing %q", want)
 		}
 	}
-	// The bye and the unplayed match offer no inputs, just their note.
-	for _, unwanted := range []string{
-		`name="wins_a_3"`, `name="wins_a_4"`,
+	// A bye has no opponent to choose.
+	if strings.Contains(html, `name="pair_b_1"`) {
+		t.Error("the bye row must not offer an opponent dropdown")
+	}
+	// Every participant is offered in every slot, so Carol can be moved into
+	// the real match.
+	if n := strings.Count(html, `<option value="3"`); n < 2 {
+		t.Errorf("expected every participant in every slot, saw Carol %d time(s)", n)
+	}
+	if !strings.Contains(html, `action="/tournaments/1/rounds/1/edit"`) {
+		t.Error("page does not post back to the round edit URL")
+	}
+}
+
+// Results are prefilled for a recorded match and replaced by a note otherwise.
+func TestRoundEdit_ResultInputsFollowEditability(t *testing.T) {
+	round := threePlayerRound()
+	round.Rows = append(round.Rows, editRowData{
+		Index: 2, PlayerAID: 4, PlayerBID: 5, PlayerAName: "Dave", PlayerBName: "Erin",
+		Note: "Not entered yet",
+	})
+	round.Participants = append(round.Participants, participantData{4, "Dave"}, participantData{5, "Erin"})
+	html := renderPage(t, "round_edit.html", roundEditData(round, false, true))
+
+	for _, want := range []string{
+		`name="wins_a_0" value="2"`,
+		`name="wins_b_0" value="1"`,
+		`name="draws_0" value="0"`,
 	} {
+		if !strings.Contains(html, want) {
+			t.Errorf("page missing prefilled result %q", want)
+		}
+	}
+	// The bye and the unplayed match get a note instead of inputs.
+	for _, unwanted := range []string{`name="wins_a_1"`, `name="wins_a_2"`} {
 		if strings.Contains(html, unwanted) {
 			t.Errorf("page should not offer %q", unwanted)
 		}
@@ -942,25 +1001,32 @@ func TestRoundEdit_EditableAndNonEditableRows(t *testing.T) {
 			t.Errorf("page missing note %q", want)
 		}
 	}
-	// It posts back to its own URL.
-	if !strings.Contains(html, `action="/tournaments/1/rounds/1/edit"`) {
-		t.Error("page does not post back to the round edit URL")
+}
+
+// The page must say that changing a pairing clears the row's result, and must
+// carry the hooks app.js needs to actually do it.
+func TestRoundEdit_ExplainsAndWiresResultClearing(t *testing.T) {
+	html := renderPage(t, "round_edit.html", roundEditData(threePlayerRound(), false, true))
+
+	if !strings.Contains(html, "clears that row's result") {
+		t.Error("page should explain that changing a pairing clears the result")
+	}
+	for _, want := range []string{"data-repair-form", "data-repair-row", "data-repair-select", "data-repair-result"} {
+		if !strings.Contains(html, want) {
+			t.Errorf("page missing the %q hook app.js keys on", want)
+		}
 	}
 }
 
 // A finished tournament gets the stronger warning, because a correction there
 // rewrites the published standings and every attendee's career statistics.
 func TestRoundEdit_FinishedTournamentWarnsAboutStatistics(t *testing.T) {
-	round := editableRoundData{Number: 1, Label: "Round 1", Pairings: []editablePairing{
-		{PlayerAID: 1, PlayerBID: 2, PlayerAName: "Alice", PlayerBName: "Bob", Recorded: true, Editable: true},
-	}}
-
-	finished := renderPage(t, "round_edit.html", roundEditData(round, true, true))
+	finished := renderPage(t, "round_edit.html", roundEditData(threePlayerRound(), true, true))
 	if !strings.Contains(finished, "career statistics") {
 		t.Error("finished tournament should warn about career statistics")
 	}
 
-	inProgress := renderPage(t, "round_edit.html", roundEditData(round, false, true))
+	inProgress := renderPage(t, "round_edit.html", roundEditData(threePlayerRound(), false, true))
 	if strings.Contains(inProgress, "career statistics") {
 		t.Error("an unfinished tournament should not claim career statistics change")
 	}
@@ -972,12 +1038,10 @@ func TestRoundEdit_FinishedTournamentWarnsAboutStatistics(t *testing.T) {
 // The bracket and Swiss notes differ: pairings stand in both cases, but for a
 // bracket round what stands is who advanced.
 func TestRoundEdit_PlayoffRoundExplainsBracketIsKept(t *testing.T) {
-	playoff := renderPage(t, "round_edit.html", roundEditData(editableRoundData{
-		Number: 1, Playoff: true, Label: "Semifinals",
-		Pairings: []editablePairing{
-			{PlayerAID: 1, PlayerBID: 2, PlayerAName: "Alice", PlayerBName: "Bob", Recorded: true, Editable: true},
-		},
-	}, false, true))
+	round := threePlayerRound()
+	round.Playoff = true
+	round.Label = "Semifinals"
+	playoff := renderPage(t, "round_edit.html", roundEditData(round, false, true))
 
 	if !strings.Contains(playoff, "Semifinals") {
 		t.Error("expected the bracket round label")
@@ -996,7 +1060,7 @@ func TestRoundEdit_PlayoffRoundExplainsBracketIsKept(t *testing.T) {
 // it cannot silently break result entry.
 func TestTournamentManage_ResultsFormUsesSharedPartial(t *testing.T) {
 	data := liveManageData(nil)
-	data["Pairings"] = []editablePairing{
+	data["Pairings"] = []livePairing{
 		{PlayerAID: 1, PlayerBID: 2, PlayerAName: "Alice", PlayerBName: "Bob",
 			PlayerAWins: 2, PlayerBWins: 0, Draws: 0, Editable: true},
 		{PlayerAID: 3, PlayerBID: -1, PlayerAName: "Carol", IsBye: true, Note: "Bye"},

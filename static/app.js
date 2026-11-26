@@ -64,4 +64,32 @@ document.addEventListener('DOMContentLoaded', function () {
             }
         }
     }, true);
+
+    // Round correction page: changing who played whom invalidates that row's
+    // result, because the recorded one belonged to a different match. Clear the
+    // row's result inputs and require them, so the organiser has to state what
+    // the new pairing actually scored rather than inheriting a number that was
+    // never theirs.
+    //
+    // The server enforces the same rule without trusting this: a blank number
+    // field does not parse, so it refuses the save and names the table. This is
+    // here to make the requirement visible at the moment the choice is made.
+    var repairForm = document.querySelector('[data-repair-form]');
+    if (repairForm) {
+        repairForm.addEventListener('change', function (e) {
+            var select = e.target;
+            if (!select.matches || !select.matches('[data-repair-select]')) {
+                return;
+            }
+            var row = select.closest('[data-repair-row]');
+            if (!row) {
+                return;
+            }
+            row.querySelectorAll('[data-repair-result]').forEach(function (input) {
+                input.value = '';
+                input.required = true;
+                input.classList.add('result-input-cleared');
+            });
+        });
+    }
 });

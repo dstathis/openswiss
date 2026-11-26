@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"sort"
 	"strconv"
 
 	"github.com/dstathis/openswiss/internal/db"
@@ -24,17 +25,47 @@ type RoundLink struct {
 	Label   string
 }
 
-// editableRound is one round ready to be displayed and corrected. raw is kept
-// alongside the display pairings because the display values clamp the engine's
-// -1 "no result" sentinel to 0, and comparing a submission against a clamped
-// value cannot tell "unchanged" from "0-0-0 entered on an empty match".
-type editableRound struct {
-	Number   int
-	Playoff  bool
-	Label    string
-	Pairings []resolvedPairing
+// participant is one player who can be selected into a slot of this round. The
+// list is the round's own players, because a round is re-partitioned and never
+// re-populated.
+type participant struct {
+	ID   int
+	Name string
+}
 
-	raw []swisstools.Pairing
+// editRow is one match as the correction page shows and submits it. Rows are
+// addressed by index rather than by player, because the players in a row are
+// exactly what this page can change.
+type editRow struct {
+	Index       int
+	PlayerAID   int
+	PlayerBID   int
+	PlayerAName string
+	PlayerBName string
+	PlayerAWins int
+	PlayerBWins int
+	Draws       int
+	IsBye       bool
+
+	// Editable gates the result inputs. A bye is scored by the engine, and a
+	// match whose result was never entered belongs on the live-round form -- but
+	// both still get their player dropdowns, so the current round can be
+	// re-paired before it is played.
+	Editable bool
+	Note     string
+}
+
+// editableRound is one round ready to be displayed, re-paired and re-scored.
+// baseline is what the engine currently holds, kept to tell a result-only
+// correction from a re-partition and an edited result from an untouched one.
+type editableRound struct {
+	Number       int
+	Playoff      bool
+	Label        string
+	Rows         []editRow
+	Participants []participant
+
+	baseline []swisstools.RoundPairing
 }
 
 // roundLinks lists every round that has been paired, Swiss then bracket, for
@@ -44,7 +75,7 @@ type editableRound struct {
 func roundLinks(eng *swisstools.Tournament) []RoundLink {
 	var links []RoundLink
 	for n := 1; n <= eng.GetCurrentRound(); n++ {
-		pairings, err := eng.GetRoundByNumber(n)
+		pairings, err := eng.GetRoundPairings(n)
 		if err != nil || len(pairings) == 0 {
 			continue
 		}
@@ -69,7 +100,7 @@ func roundLinks(eng *swisstools.Tournament) []RoundLink {
 
 // resolveEditableRound loads one round for display or correction. round is
 // 1-based for both Swiss and bracket rounds, matching RoundLink and
-// engine.LiveRound.
+// engine.LiveRound; the engine's 0-based bracket index stays inside here.
 func resolveEditableRound(eng *swisstools.Tournament, round int, playoff bool) (editableRound, error) {
 	er := editableRound{Number: round, Playoff: playoff}
 
@@ -78,87 +109,195 @@ func resolveEditableRound(eng *swisstools.Tournament, round int, playoff bool) (
 		if pl == nil {
 			return editableRound{}, fmt.Errorf("no playoff started")
 		}
-		pairings, err := eng.GetPlayoffRoundByNumber(round - 1)
+		pairings, err := eng.GetPlayoffRoundPairings(round - 1)
 		if err != nil {
 			return editableRound{}, err
 		}
-		er.raw = pairings
+		er.baseline = pairings
 		er.Label = export.PlayoffRoundName(len(pl.Rounds), round-1)
 	} else {
-		pairings, err := eng.GetRoundByNumber(round)
+		pairings, err := eng.GetRoundPairings(round)
 		if err != nil {
 			return editableRound{}, err
 		}
-		er.raw = pairings
+		er.baseline = pairings
 		er.Label = fmt.Sprintf("Round %d", round)
 	}
 
-	if len(er.raw) == 0 {
+	if len(er.baseline) == 0 {
 		return editableRound{}, fmt.Errorf("round %d has no pairings", round)
 	}
 
-	er.Pairings = resolvePairings(eng, er.raw)
-	for i := range er.Pairings {
-		p := &er.Pairings[i]
-		switch {
-		// Testing both sides rather than trusting IsBye: RemovePlayerById can
-		// leave the bye in slot A (see issue #6), and offering result inputs
-		// for a match against nobody is worse here than on a live round.
-		case p.IsBye || p.PlayerAID == swisstools.BYE_OPPONENT_ID || p.PlayerBID == swisstools.BYE_OPPONENT_ID:
-			p.Editable, p.Note = false, "Bye"
-		// This page corrects results that were recorded. A match still waiting
-		// for its first entry belongs on the live-round form, and offering it
-		// here would silently do nothing on submit.
-		case !p.Recorded:
-			p.Editable, p.Note = false, "Not entered yet"
-		default:
-			p.Editable, p.Note = true, ""
+	name := func(id int) string {
+		if p, ok := eng.GetPlayerById(id); ok {
+			return p.Name
 		}
+		return ""
 	}
+
+	for i, p := range er.baseline {
+		a, b := p.PlayerA, p.PlayerB
+		aWins, bWins := p.PlayerAWins, p.PlayerBWins
+		// Normalize the bye into slot B. RemovePlayerById can leave it in slot A
+		// (see issue #6), and the engine only accepts a bye as PlayerB on the way
+		// back in -- so a page that rendered it in slot A would offer a dropdown
+		// facing nobody and then be rejected on save.
+		if a == swisstools.BYE_OPPONENT_ID {
+			a, b = b, a
+			aWins, bWins = bWins, aWins
+		}
+
+		row := editRow{
+			Index:       i,
+			PlayerAID:   a,
+			PlayerBID:   b,
+			PlayerAName: name(a),
+			PlayerAWins: max(aWins, 0),
+			PlayerBWins: max(bWins, 0),
+			Draws:       max(p.Draws, 0),
+			IsBye:       b == swisstools.BYE_OPPONENT_ID,
+		}
+		if !row.IsBye {
+			row.PlayerBName = name(b)
+		}
+
+		recorded := p.PlayerAWins != swisstools.UNINITIALIZED_RESULT &&
+			p.PlayerBWins != swisstools.UNINITIALIZED_RESULT &&
+			p.Draws != swisstools.UNINITIALIZED_RESULT
+		switch {
+		case row.IsBye:
+			row.Editable, row.Note = false, "Bye"
+		case !recorded:
+			row.Editable, row.Note = false, "Not entered yet"
+		default:
+			row.Editable = true
+		}
+		er.Rows = append(er.Rows, row)
+	}
+
+	er.Participants = roundParticipants(er.Rows)
 	return er, nil
 }
 
-// amendmentsFromForm builds one amendment per pairing whose posted values
-// differ from the stored ones, using the same wins_a_/wins_b_/draws_ keys keyed
-// on player A that the live-round results form uses. Amendments are therefore
-// always stated from player A's point of view.
+// roundParticipants lists the round's players by name, for the slot dropdowns.
+func roundParticipants(rows []editRow) []participant {
+	seen := map[int]bool{}
+	var out []participant
+	for _, r := range rows {
+		for _, p := range []participant{{r.PlayerAID, r.PlayerAName}, {r.PlayerBID, r.PlayerBName}} {
+			if p.ID == swisstools.BYE_OPPONENT_ID || seen[p.ID] {
+				continue
+			}
+			seen[p.ID] = true
+			out = append(out, p)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out
+}
+
+// submissionFromForm reads the posted round back as engine rows. Every row is
+// read, so the result is the whole proposed round -- which is what a
+// re-partition has to be validated and applied as.
 //
-// Comparing rather than rewriting every row matters three times over: an
-// untouched round is left alone, the audit log records only real corrections,
-// and a bracket match that has not been played cannot be submitted as the drawn
-// 0-0 result its empty inputs would otherwise produce.
-func amendmentsFromForm(form url.Values, er editableRound) []engine.Amendment {
-	var changes []engine.Amendment
-	for i, p := range er.Pairings {
-		// resolveEditableRound has already cleared Editable for byes and for
-		// matches whose result was never entered, so this one test covers both.
-		if !p.Editable {
-			continue
+// A row the page did not make editable keeps whatever the engine already holds,
+// including the "not played yet" sentinel, so re-pairing the current round does
+// not force results to be invented for it.
+func submissionFromForm(form url.Values, er editableRound) ([]engine.Repairing, error) {
+	rows := make([]engine.Repairing, 0, len(er.Rows))
+
+	for _, row := range er.Rows {
+		i := strconv.Itoa(row.Index)
+
+		playerA, ok := formInt(form, "pair_a_"+i)
+		if !ok {
+			return nil, fmt.Errorf("table %d: no player selected", row.Index+1)
+		}
+		playerB := swisstools.BYE_OPPONENT_ID
+		if !row.IsBye {
+			playerB, ok = formInt(form, "pair_b_"+i)
+			if !ok {
+				return nil, fmt.Errorf("table %d: no opponent selected", row.Index+1)
+			}
 		}
 
-		suffix := strconv.Itoa(p.PlayerAID)
-		wins, okWins := formInt(form, "wins_a_"+suffix)
-		losses, okLosses := formInt(form, "wins_b_"+suffix)
-		draws, okDraws := formInt(form, "draws_"+suffix)
-		if !okWins || !okLosses || !okDraws {
-			// Row absent or unparseable in this submission: leave it as it is
-			// rather than reading a missing field as a zero.
-			continue
+		out := engine.Repairing{PlayerAID: playerA, PlayerBID: playerB}
+
+		switch {
+		case row.IsBye:
+			// The engine scores byes from config whatever is sent.
+			out.Wins, out.Losses, out.Draws = row.PlayerAWins, row.PlayerBWins, row.Draws
+		case !row.Editable:
+			// Never played; leave it that way.
+			out.Wins = swisstools.UNINITIALIZED_RESULT
+			out.Losses = swisstools.UNINITIALIZED_RESULT
+			out.Draws = swisstools.UNINITIALIZED_RESULT
+		default:
+			// The one check worth making here rather than leaving to the engine:
+			// a blank field would be accepted as "not played", and the failure
+			// would surface later from RecomputeStandings as "incomplete match
+			// found in round N" -- correct, but a worse message than naming the
+			// table. The browser blanks these when a pairing changes, so this is
+			// also what makes re-entering a changed row mandatory.
+			wins, okW := formInt(form, "wins_a_"+i)
+			losses, okL := formInt(form, "wins_b_"+i)
+			draws, okD := formInt(form, "draws_"+i)
+			if !okW || !okL || !okD {
+				return nil, fmt.Errorf("table %d: enter the result", row.Index+1)
+			}
+			out.Wins, out.Losses, out.Draws = wins, losses, draws
 		}
 
-		raw := er.raw[i]
-		if wins == raw.PlayerAWins() && losses == raw.PlayerBWins() && draws == raw.Draws() {
+		rows = append(rows, out)
+	}
+	return rows, nil
+}
+
+// repartitions reports whether the submission changes who played whom, as
+// opposed to only what the result was. Slot order within a match does not
+// count: A versus B and B versus A are the same match.
+func repartitions(rows []engine.Repairing, baseline []swisstools.RoundPairing) bool {
+	if len(rows) != len(baseline) {
+		return true
+	}
+	for i, r := range rows {
+		b := baseline[i]
+		same := (r.PlayerAID == b.PlayerA && r.PlayerBID == b.PlayerB) ||
+			(r.PlayerAID == b.PlayerB && r.PlayerBID == b.PlayerA)
+		if !same {
+			return true
+		}
+	}
+	return false
+}
+
+// amendmentsFor returns the result changes in a submission that leaves the
+// pairings alone, so an untouched form is a no-op and the audit log records
+// only real corrections.
+func amendmentsFor(rows []engine.Repairing, er editableRound) []engine.Amendment {
+	var out []engine.Amendment
+	for i, r := range rows {
+		if !er.Rows[i].Editable {
 			continue
 		}
-
-		changes = append(changes, engine.Amendment{
-			PlayerID: p.PlayerAID,
-			Wins:     wins,
-			Losses:   losses,
-			Draws:    draws,
+		b := er.baseline[i]
+		// The baseline may hold this match the other way round; state it from
+		// the submitted player A's point of view before comparing.
+		wasWins, wasLosses := b.PlayerAWins, b.PlayerBWins
+		if r.PlayerAID == b.PlayerB {
+			wasWins, wasLosses = b.PlayerBWins, b.PlayerAWins
+		}
+		if r.Wins == wasWins && r.Losses == wasLosses && r.Draws == b.Draws {
+			continue
+		}
+		out = append(out, engine.Amendment{
+			PlayerID: r.PlayerAID,
+			Wins:     r.Wins,
+			Losses:   r.Losses,
+			Draws:    r.Draws,
 		})
 	}
-	return changes
+	return out
 }
 
 func formInt(form url.Values, key string) (int, bool) {
@@ -204,7 +343,8 @@ func (h *TournamentHandler) parseRoundRequest(w http.ResponseWriter, r *http.Req
 	return t, round, r.URL.Query().Get("playoff") == "1", true
 }
 
-// EditRoundPage renders the result-correction form for one completed round.
+// EditRoundPage renders the correction form for one round: its pairings and its
+// recorded results, both editable.
 func (h *TournamentHandler) EditRoundPage(w http.ResponseWriter, r *http.Request) {
 	t, round, playoff, ok := h.parseRoundRequest(w, r)
 	if !ok {
@@ -247,7 +387,8 @@ func roundAdvanced(eng *swisstools.Tournament, round int, playoff bool) bool {
 	return eng.GetStatus() == "finished" || round < eng.GetCurrentRound()
 }
 
-// AmendRound applies corrections to one round's recorded results.
+// AmendRound applies a round's corrections: a result fix, a re-partition of who
+// played whom, or both at once.
 func (h *TournamentHandler) AmendRound(w http.ResponseWriter, r *http.Request) {
 	t, round, playoff, ok := h.parseRoundRequest(w, r)
 	if !ok {
@@ -265,22 +406,37 @@ func (h *TournamentHandler) AmendRound(w http.ResponseWriter, r *http.Request) {
 			if err != nil {
 				return "", err
 			}
-			amendments := amendmentsFromForm(r.Form, er)
-			if len(amendments) == 0 {
-				return "", nil
+			rows, err := submissionFromForm(r.Form, er)
+			if err != nil {
+				return "", err
 			}
 
-			// AmendSwissRound / AmendPlayoffRound log the correction themselves,
-			// so this path and the REST endpoint record it identically.
 			correction := engine.Correction{
 				TournamentID: t.ID,
 				Round:        round,
 				ActorUserID:  userID(user),
 			}
-			if playoff {
-				err = engine.AmendPlayoffRound(eng, correction, amendments)
+
+			// A plain result fix stays on the narrower path that has been
+			// running in production since the correction feature shipped; only a
+			// change of opponents goes through a whole-round replacement. The
+			// engine functions log the change either way.
+			if repartitions(rows, er.baseline) {
+				if playoff {
+					err = engine.RepairPlayoffRound(eng, correction, rows)
+				} else {
+					err = engine.RepairSwissRound(eng, correction, rows)
+				}
 			} else {
-				err = engine.AmendSwissRound(eng, correction, amendments)
+				amendments := amendmentsFor(rows, er)
+				if len(amendments) == 0 {
+					return "", nil
+				}
+				if playoff {
+					err = engine.AmendPlayoffRound(eng, correction, amendments)
+				} else {
+					err = engine.AmendSwissRound(eng, correction, amendments)
+				}
 			}
 			if err != nil {
 				return "", err
@@ -294,7 +450,6 @@ func (h *TournamentHandler) AmendRound(w http.ResponseWriter, r *http.Request) {
 					return "", err
 				}
 			}
-
 			// A correction never moves a tournament between states.
 			return "", nil
 		})
