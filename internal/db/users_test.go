@@ -535,3 +535,129 @@ func TestDeleteUserSessionsExceptAll(t *testing.T) {
 		t.Error("session survived a full revocation")
 	}
 }
+
+// Attempts below the threshold leave locked_until NULL. The RETURNING clause
+// compares it to now(), and NULL > now() is NULL, so without a COALESCE the
+// scan into a bool fails and every ordinary failed login logs an error.
+func TestRecordFailedLogin_BelowThreshold(t *testing.T) {
+	database := testDB(t)
+	ctx := context.Background()
+
+	u, err := CreateUser(ctx, database, "lockout@example.com", "Lockout", "hash123")
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+
+	for i := 1; i < AuthLockoutThreshold; i++ {
+		locked, attempts, err := RecordFailedLogin(ctx, database, u.ID)
+		if err != nil {
+			t.Fatalf("RecordFailedLogin attempt %d: %v", i, err)
+		}
+		if locked {
+			t.Errorf("attempt %d of %d should not lock the account", i, AuthLockoutThreshold)
+		}
+		if attempts != i {
+			t.Errorf("attempt %d reported %d attempts", i, attempts)
+		}
+	}
+
+	got, err := GetUserByID(ctx, database, u.ID)
+	if err != nil {
+		t.Fatalf("GetUserByID: %v", err)
+	}
+	if got.LockedUntil != nil {
+		t.Errorf("locked_until should still be NULL, got %v", got.LockedUntil)
+	}
+	if got.IsLocked(time.Now()) {
+		t.Error("account should not be locked below the threshold")
+	}
+}
+
+func TestRecordFailedLogin_LocksAtThreshold(t *testing.T) {
+	database := testDB(t)
+	ctx := context.Background()
+
+	u, err := CreateUser(ctx, database, "lockout@example.com", "Lockout", "hash123")
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+
+	var locked bool
+	var attempts int
+	for i := 1; i <= AuthLockoutThreshold; i++ {
+		locked, attempts, err = RecordFailedLogin(ctx, database, u.ID)
+		if err != nil {
+			t.Fatalf("RecordFailedLogin attempt %d: %v", i, err)
+		}
+	}
+	if !locked {
+		t.Errorf("account should be locked after %d attempts", AuthLockoutThreshold)
+	}
+	if attempts != AuthLockoutThreshold {
+		t.Errorf("attempts = %d, want %d", attempts, AuthLockoutThreshold)
+	}
+
+	got, err := GetUserByID(ctx, database, u.ID)
+	if err != nil {
+		t.Fatalf("GetUserByID: %v", err)
+	}
+	if got.LockedUntil == nil {
+		t.Fatal("locked_until should be set at the threshold")
+	}
+	if !got.IsLocked(time.Now()) {
+		t.Error("IsLocked should report a fresh lock")
+	}
+	if remaining := time.Until(*got.LockedUntil); remaining > AuthLockoutDuration {
+		t.Errorf("lock lasts %v, longer than the %v duration", remaining, AuthLockoutDuration)
+	}
+
+	// A further attempt on an already-locked account keeps it locked and
+	// returns a non-NULL comparison, so it must not error either.
+	locked, attempts, err = RecordFailedLogin(ctx, database, u.ID)
+	if err != nil {
+		t.Fatalf("RecordFailedLogin past threshold: %v", err)
+	}
+	if !locked || attempts != AuthLockoutThreshold+1 {
+		t.Errorf("past threshold: locked=%v attempts=%d, want true/%d", locked, attempts, AuthLockoutThreshold+1)
+	}
+}
+
+// A successful login clears the counter, so the next failure starts over from
+// one and the stale locked_until timestamp is gone.
+func TestResetFailedLogins_ClearsLockout(t *testing.T) {
+	database := testDB(t)
+	ctx := context.Background()
+
+	u, err := CreateUser(ctx, database, "lockout@example.com", "Lockout", "hash123")
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	for i := 0; i < AuthLockoutThreshold; i++ {
+		if _, _, err := RecordFailedLogin(ctx, database, u.ID); err != nil {
+			t.Fatalf("RecordFailedLogin: %v", err)
+		}
+	}
+
+	if err := ResetFailedLogins(ctx, database, u.ID); err != nil {
+		t.Fatalf("ResetFailedLogins: %v", err)
+	}
+
+	got, err := GetUserByID(ctx, database, u.ID)
+	if err != nil {
+		t.Fatalf("GetUserByID: %v", err)
+	}
+	if got.LockedUntil != nil {
+		t.Errorf("locked_until should be cleared, got %v", got.LockedUntil)
+	}
+	if got.IsLocked(time.Now()) {
+		t.Error("account should be unlocked after a reset")
+	}
+
+	locked, attempts, err := RecordFailedLogin(ctx, database, u.ID)
+	if err != nil {
+		t.Fatalf("RecordFailedLogin after reset: %v", err)
+	}
+	if locked || attempts != 1 {
+		t.Errorf("after reset: locked=%v attempts=%d, want false/1", locked, attempts)
+	}
+}

@@ -469,6 +469,10 @@ const (
 // RecordFailedLogin increments the user's failure counter and locks the
 // account once the threshold is hit. Returns whether the account is now
 // locked and the new attempt count.
+//
+// The COALESCE is load-bearing: locked_until is NULL for an account that has
+// never been locked, and NULL > now() is NULL rather than false, which fails
+// to scan into a bool.
 func RecordFailedLogin(ctx context.Context, db *sql.DB, userID int64) (locked bool, attempts int, err error) {
 	err = db.QueryRowContext(ctx,
 		`UPDATE users
@@ -478,7 +482,8 @@ func RecordFailedLogin(ctx context.Context, db *sql.DB, userID int64) (locked bo
 		         ELSE locked_until
 		       END
 		 WHERE id = $3
-		 RETURNING failed_login_attempts, locked_until > now()`,
+		 RETURNING failed_login_attempts,
+		           COALESCE(locked_until > now(), false)`,
 		AuthLockoutThreshold,
 		fmt.Sprintf("%d seconds", int(AuthLockoutDuration.Seconds())),
 		userID,
