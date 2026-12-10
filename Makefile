@@ -57,8 +57,9 @@ TEST_DB_PASS      := openswiss_test
 TEST_DB_NAME      := openswiss_test
 TEST_DB_PORT      := 5433
 TEST_DATABASE_URL := postgres://$(TEST_DB_USER):$(TEST_DB_PASS)@localhost:$(TEST_DB_PORT)/$(TEST_DB_NAME)?sslmode=disable
+COVERAGE_OUT      := coverage.out
 
-.PHONY: run migrate test test-integration test-load test-db-up test-db-down lint fmt
+.PHONY: run migrate test test-unit test-integration test-load test-db-up test-db-down coverage lint fmt
 
 run: ## Run the server locally (requires DATABASE_URL; run `make migrate` first)
 	go run . serve
@@ -66,10 +67,27 @@ run: ## Run the server locally (requires DATABASE_URL; run `make migrate` first)
 migrate: ## Apply database migrations locally (requires DATABASE_URL)
 	go run . migrate
 
-test: ## Run unit tests
+# The default test target runs BOTH suites. Most of this project's tests are
+# behind the `integration` build tag, so a unit-only run reports success while
+# leaving the majority of the suite unexecuted — that is how a NULL-handling
+# bug in db.RecordFailedLogin once reached production. Use `test-unit` for the
+# fast inner loop, but `test` is what "all tests pass" means.
+#
+# The unit pass runs first purely to fail fast: a build tag only adds files, so
+# the tagged run below re-executes the untagged tests anyway.
+test: test-db-up ## Run all tests: unit + integration (needs docker)
+	go test ./... -count=1 && \
+		TEST_DATABASE_URL=$(TEST_DATABASE_URL) go test -tags integration -p 1 -count=1 ./...; \
+	status=$$?; $(MAKE) test-db-down; exit $$status
+
+test-unit: ## Run unit tests only (fast; skips ~480 integration tests)
 	go test ./... -count=1
 
 test-db-up:
+	@command -v docker >/dev/null 2>&1 || { \
+		echo "ERROR: docker is required for integration tests (test DB on port $(TEST_DB_PORT))."; \
+		echo "       Install docker, or run 'make test-unit' for the unit suite only."; \
+		exit 1; }
 	@docker start $(TEST_DB_CONTAINER) 2>/dev/null || \
 		docker run -d --name $(TEST_DB_CONTAINER) \
 			-e POSTGRES_USER=$(TEST_DB_USER) \
@@ -90,8 +108,28 @@ test-load: test-db-up ## Run 5000-player load test (auto-creates test DB)
 	TEST_DATABASE_URL=$(TEST_DATABASE_URL) go test -tags loadtest -v -timeout 10m ./internal/engine/; \
 	status=$$?; $(MAKE) test-db-down; exit $$status
 
-lint: ## Run go vet
+# A build tag only ever adds files, so `-tags integration` compiles the untagged
+# unit tests as well. One tagged run therefore produces a complete profile for
+# the whole suite, with no profiles to merge.
+coverage: test-db-up ## Report statement coverage across both suites
+	TEST_DATABASE_URL=$(TEST_DATABASE_URL) go test -tags integration -p 1 -count=1 \
+		-coverpkg=./... -coverprofile=$(COVERAGE_OUT) ./...; \
+	status=$$?; $(MAKE) test-db-down; \
+	if [ $$status -ne 0 ]; then exit $$status; fi; \
+	go tool cover -func=$(COVERAGE_OUT) | tail -n 1
+	@echo
+	@echo "  per-function:  go tool cover -func=$(COVERAGE_OUT)"
+	@echo "  uncovered:     go tool cover -func=$(COVERAGE_OUT) | grep ' 0.0%'"
+	@echo "  browser:       go tool cover -html=$(COVERAGE_OUT)"
+
+lint: ## Run go vet and check formatting
 	go vet ./...
+	@unformatted=$$(gofmt -l .); \
+	if [ -n "$$unformatted" ]; then \
+		echo "ERROR: these files are not gofmt-clean (run 'make fmt'):"; \
+		echo "$$unformatted" | sed 's/^/  /'; \
+		exit 1; \
+	fi
 
 fmt: ## Format Go source files
 	gofmt -w .

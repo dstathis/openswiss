@@ -6,51 +6,17 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
-	"os"
 	"testing"
 
 	"github.com/dstathis/openswiss/internal/db"
 	"github.com/dstathis/openswiss/internal/models"
-	"github.com/golang-migrate/migrate/v4"
-	"github.com/golang-migrate/migrate/v4/database/postgres"
-	_ "github.com/golang-migrate/migrate/v4/source/file"
-	_ "github.com/lib/pq"
+	"github.com/dstathis/openswiss/internal/testsupport"
 )
 
+// backfillTestDB is a shim over testsupport.DB; the setup is shared across suites.
 func backfillTestDB(t *testing.T) *sql.DB {
 	t.Helper()
-	dsn := os.Getenv("TEST_DATABASE_URL")
-	if dsn == "" {
-		t.Skip("TEST_DATABASE_URL not set, skipping integration test")
-	}
-	database, err := sql.Open("postgres", dsn)
-	if err != nil {
-		t.Fatalf("open db: %v", err)
-	}
-	if err := database.Ping(); err != nil {
-		t.Fatalf("ping db: %v", err)
-	}
-
-	driver, err := postgres.WithInstance(database, &postgres.Config{})
-	if err != nil {
-		t.Fatalf("create migration driver: %v", err)
-	}
-	m, err := migrate.NewWithDatabaseInstance("file://migrations", "postgres", driver)
-	if err != nil {
-		t.Fatalf("create migrator: %v", err)
-	}
-	if err := m.Up(); err != nil && err != migrate.ErrNoChange {
-		t.Fatalf("run migrations: %v", err)
-	}
-
-	for _, table := range []string{"round_timers", "matches", "tournament_results", "password_resets", "registrations", "api_keys", "sessions", "tournaments", "users"} {
-		if _, err := database.Exec(fmt.Sprintf("DELETE FROM %s", table)); err != nil {
-			t.Fatalf("clean table %s: %v", table, err)
-		}
-	}
-
-	t.Cleanup(func() { database.Close() })
-	return database
+	return testsupport.DB(t)
 }
 
 // tournamentWithStatus creates a bare tournament in the given status. The

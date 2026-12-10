@@ -17,3 +17,6 @@ Thumbs.db
 
 # Backups produced by the compose backup sidecar
 backups/
+
+# Coverage profile from `make coverage`
+coverage.out
