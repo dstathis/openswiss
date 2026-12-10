@@ -169,3 +169,33 @@ func TestPlainTruncateRuneBoundary(t *testing.T) {
 		t.Errorf("expected 10 runes before the ellipsis, got %d (%q)", n, got)
 	}
 }
+
+// The existing TestPlain table covers zero max, the word-boundary cut, code
+// blocks and emphasis. These are the branches it leaves out.
+func TestPlainTruncateEdgeBranches(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		src  string
+		max  int
+		want string
+	}{
+		{"negative max returns nothing", "some text here", -5, ""},
+		{"exactly max is untouched", "12345", 5, "12345"},
+		// No space to fall back to, so the cut has to land mid-word rather
+		// than returning an empty string.
+		{"single long word cuts mid-word", "aaaaaaaaaaaaaaaaaaaa", 5, "aaaaa\u2026"},
+	} {
+		if got := Plain(&tc.src, tc.max); got != tc.want {
+			t.Errorf("%s: Plain(%q, %d) = %q, want %q", tc.name, tc.src, tc.max, got, tc.want)
+		}
+	}
+}
+
+// An autolink has no Text child; its label is what carries the URL into the
+// excerpt.
+func TestPlainAutolinkLabel(t *testing.T) {
+	src := "see https://example.com/x for details"
+	if got := Plain(&src, 500); !strings.Contains(got, "https://example.com/x") {
+		t.Errorf("Plain(%q) = %q, want the autolink label included", src, got)
+	}
+}

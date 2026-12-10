@@ -25,6 +25,12 @@ func (c *Config) Enabled() bool {
 // Sender sends emails via SMTP.
 type Sender struct {
 	Config Config
+
+	// tlsConfig overrides the TLS settings for implicit-TLS (port 465)
+	// connections. Nil means production behaviour: verify the server's
+	// certificate against the system roots for Config.Host. Tests set it so
+	// they can point at a listener with a self-signed certificate.
+	tlsConfig *tls.Config
 }
 
 // SendPasswordReset sends a password-reset email with the given token link.
@@ -106,7 +112,10 @@ func (s *Sender) sendSTARTTLS(addr, to string, msg []byte) error {
 
 // sendImplicitTLS connects over TLS from the start (port 465).
 func (s *Sender) sendImplicitTLS(addr, to string, msg []byte) error {
-	tlsConfig := &tls.Config{ServerName: s.Config.Host}
+	tlsConfig := s.tlsConfig
+	if tlsConfig == nil {
+		tlsConfig = &tls.Config{ServerName: s.Config.Host}
+	}
 	conn, err := tls.Dial("tcp", addr, tlsConfig)
 	if err != nil {
 		return fmt.Errorf("tls dial: %w", err)

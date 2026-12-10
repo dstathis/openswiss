@@ -18,9 +18,15 @@ func runFakeSMTP(t *testing.T) (addrHost, addrPort string, body <-chan string, s
 		t.Fatalf("listen: %v", err)
 	}
 	host, port, _ := net.SplitHostPort(ln.Addr().String())
-
 	out := make(chan string, 1)
-	go func() {
+	go acceptOneSMTP(ln, out)
+	return host, port, out, func() { ln.Close() }
+}
+
+// acceptOneSMTP serves a single SMTP conversation on ln. Shared by the plain
+// and TLS listeners so both speak an identical dialogue.
+func acceptOneSMTP(ln net.Listener, out chan<- string) {
+	{
 		conn, err := ln.Accept()
 		if err != nil {
 			return
@@ -70,9 +76,7 @@ func runFakeSMTP(t *testing.T) (addrHost, addrPort string, body <-chan string, s
 			}
 			w.Flush()
 		}
-	}()
-
-	return host, port, out, func() { ln.Close() }
+	}
 }
 
 func TestSender_SendSTARTTLS_NoAuth(t *testing.T) {
@@ -138,5 +142,70 @@ func TestSender_BuildMessage_Format(t *testing.T) {
 	}
 	if !strings.Contains(str, "Content-Type: text/plain; charset=\"utf-8\"") {
 		t.Error("expected Content-Type header")
+	}
+}
+
+func TestSender_SendStaffGranted_Content(t *testing.T) {
+	host, port, body, stop := runFakeSMTP(t)
+	defer stop()
+
+	s := &Sender{Config: Config{Host: host, Port: port, From: "noreply@example.com"}}
+	err := s.SendStaffGranted("judge@example.com", "Dana", "judge", "Friday Night Swiss",
+		"https://openswiss.test/tournaments/7")
+	if err != nil {
+		t.Fatalf("SendStaffGranted: %v", err)
+	}
+
+	got := <-body
+	for _, want := range []string{
+		"To: judge@example.com",
+		"Added as judge for Friday Night Swiss",
+		"Dana",
+		"https://openswiss.test/tournaments/7",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("message is missing %q:\n%s", want, got)
+		}
+	}
+}
+
+func TestSender_SendEmailVerification_Content(t *testing.T) {
+	host, port, body, stop := runFakeSMTP(t)
+	defer stop()
+
+	s := &Sender{Config: Config{Host: host, Port: port, From: "noreply@example.com"}}
+	err := s.SendEmailVerification("new@example.com", "https://openswiss.test/verify-email?token=xyz")
+	if err != nil {
+		t.Fatalf("SendEmailVerification: %v", err)
+	}
+
+	got := <-body
+	for _, want := range []string{
+		"To: new@example.com",
+		"Confirm your email",
+		"https://openswiss.test/verify-email?token=xyz",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("message is missing %q:\n%s", want, got)
+		}
+	}
+}
+
+// Authentication is attempted only when a user is configured; an anonymous
+// relay (the common self-hosted case) must not get a PLAIN AUTH it rejects.
+func TestSender_SendSTARTTLS_WithUserAttemptsAuth(t *testing.T) {
+	host, port, _, stop := runFakeSMTP(t)
+	defer stop()
+
+	s := &Sender{Config: Config{
+		Host: host, Port: port, From: "noreply@example.com",
+		User: "mailer", Password: "secret",
+	}}
+	// The fake server advertises no AUTH extension, so net/smtp refuses to
+	// send credentials over an unencrypted link. The error proves the auth
+	// branch was taken rather than skipped.
+	err := s.send("user@example.com", "Hi", "Hello")
+	if err == nil {
+		t.Fatal("expected an auth-related failure against a server with no AUTH support")
 	}
 }
