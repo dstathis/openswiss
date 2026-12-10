@@ -661,3 +661,252 @@ func TestResetFailedLogins_ClearsLockout(t *testing.T) {
 		t.Errorf("after reset: locked=%v attempts=%d, want false/1", locked, attempts)
 	}
 }
+
+// Email verifications
+
+// An ordinary signup verification carries no new_email, so the column comes
+// back NULL. models.EmailVerification.NewEmail is a *string for that reason —
+// scanning NULL into a plain string is what broke RecordFailedLogin.
+func TestEmailVerification_SignupHasNilNewEmail(t *testing.T) {
+	database := testDB(t)
+	ctx := context.Background()
+
+	u, err := CreateUser(ctx, database, "verify@example.com", "Verify", "hash123")
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	if err := CreateEmailVerification(ctx, database, u.ID, "hash-signup", time.Now().Add(time.Hour), nil); err != nil {
+		t.Fatalf("CreateEmailVerification: %v", err)
+	}
+
+	v, err := GetEmailVerificationByTokenHash(ctx, database, "hash-signup")
+	if err != nil {
+		t.Fatalf("GetEmailVerificationByTokenHash: %v", err)
+	}
+	if v.UserID != u.ID {
+		t.Errorf("user_id = %d, want %d", v.UserID, u.ID)
+	}
+	if v.NewEmail != nil {
+		t.Errorf("NewEmail = %v, want nil for a signup verification", *v.NewEmail)
+	}
+}
+
+// A pending email *change* stores the requested address, which stays unapplied
+// until the token is consumed.
+func TestEmailVerification_ChangeCarriesNewEmail(t *testing.T) {
+	database := testDB(t)
+	ctx := context.Background()
+
+	u, err := CreateUser(ctx, database, "old@example.com", "Changer", "hash123")
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	newAddr := "new@example.com"
+	if err := CreateEmailVerification(ctx, database, u.ID, "hash-change", time.Now().Add(time.Hour), &newAddr); err != nil {
+		t.Fatalf("CreateEmailVerification: %v", err)
+	}
+
+	v, err := GetEmailVerificationByTokenHash(ctx, database, "hash-change")
+	if err != nil {
+		t.Fatalf("GetEmailVerificationByTokenHash: %v", err)
+	}
+	if v.NewEmail == nil {
+		t.Fatal("NewEmail should be set for a pending change")
+	}
+	if *v.NewEmail != newAddr {
+		t.Errorf("NewEmail = %q, want %q", *v.NewEmail, newAddr)
+	}
+
+	// The account keeps its current address until the token is used.
+	got, err := GetUserByID(ctx, database, u.ID)
+	if err != nil {
+		t.Fatalf("GetUserByID: %v", err)
+	}
+	if got.Email != "old@example.com" {
+		t.Errorf("email = %q, want the address to be unchanged until confirmation", got.Email)
+	}
+}
+
+// The lookup filters on expires_at > now(), so an expired token is
+// indistinguishable from a bad one.
+func TestGetEmailVerificationByTokenHash_Expired(t *testing.T) {
+	database := testDB(t)
+	ctx := context.Background()
+
+	u, err := CreateUser(ctx, database, "expired@example.com", "Expired", "hash123")
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	if err := CreateEmailVerification(ctx, database, u.ID, "hash-expired", time.Now().Add(-time.Second), nil); err != nil {
+		t.Fatalf("CreateEmailVerification: %v", err)
+	}
+
+	if _, err := GetEmailVerificationByTokenHash(ctx, database, "hash-expired"); err != sql.ErrNoRows {
+		t.Errorf("expired token error = %v, want sql.ErrNoRows", err)
+	}
+	if _, err := GetEmailVerificationByTokenHash(ctx, database, "never-existed"); err != sql.ErrNoRows {
+		t.Errorf("unknown token error = %v, want sql.ErrNoRows", err)
+	}
+}
+
+// Issuing a fresh verification invalidates the previous one, so a link mailed
+// twice cannot be redeemed with the older token.
+func TestCreateEmailVerification_ReplacesExisting(t *testing.T) {
+	database := testDB(t)
+	ctx := context.Background()
+
+	u, err := CreateUser(ctx, database, "replace@example.com", "Replace", "hash123")
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	expires := time.Now().Add(time.Hour)
+	if err := CreateEmailVerification(ctx, database, u.ID, "hash-first", expires, nil); err != nil {
+		t.Fatalf("CreateEmailVerification first: %v", err)
+	}
+	if err := CreateEmailVerification(ctx, database, u.ID, "hash-second", expires, nil); err != nil {
+		t.Fatalf("CreateEmailVerification second: %v", err)
+	}
+
+	if _, err := GetEmailVerificationByTokenHash(ctx, database, "hash-first"); err != sql.ErrNoRows {
+		t.Errorf("superseded token error = %v, want sql.ErrNoRows", err)
+	}
+	if _, err := GetEmailVerificationByTokenHash(ctx, database, "hash-second"); err != nil {
+		t.Errorf("newest token should still resolve: %v", err)
+	}
+}
+
+// The UPDATE carries `AND email_verified_at IS NULL`, so redeeming a second
+// link cannot move an already-set verification timestamp.
+func TestMarkUserEmailVerified_IsIdempotent(t *testing.T) {
+	database := testDB(t)
+	ctx := context.Background()
+
+	u, err := CreateUser(ctx, database, "mark@example.com", "Mark", "hash123")
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	if u.EmailVerified() {
+		t.Fatal("a fresh user should not be verified")
+	}
+
+	if err := MarkUserEmailVerified(ctx, database, u.ID); err != nil {
+		t.Fatalf("MarkUserEmailVerified: %v", err)
+	}
+	first, err := GetUserByID(ctx, database, u.ID)
+	if err != nil {
+		t.Fatalf("GetUserByID: %v", err)
+	}
+	if !first.EmailVerified() {
+		t.Fatal("user should be verified after the first call")
+	}
+
+	if err := MarkUserEmailVerified(ctx, database, u.ID); err != nil {
+		t.Fatalf("MarkUserEmailVerified again: %v", err)
+	}
+	second, err := GetUserByID(ctx, database, u.ID)
+	if err != nil {
+		t.Fatalf("GetUserByID: %v", err)
+	}
+	if !second.EmailVerifiedAt.Equal(*first.EmailVerifiedAt) {
+		t.Errorf("verified_at moved from %v to %v; the IS NULL guard should prevent that",
+			first.EmailVerifiedAt, second.EmailVerifiedAt)
+	}
+}
+
+func TestDeleteEmailVerification(t *testing.T) {
+	database := testDB(t)
+	ctx := context.Background()
+
+	u, err := CreateUser(ctx, database, "consume@example.com", "Consume", "hash123")
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	if err := CreateEmailVerification(ctx, database, u.ID, "hash-consume", time.Now().Add(time.Hour), nil); err != nil {
+		t.Fatalf("CreateEmailVerification: %v", err)
+	}
+	v, err := GetEmailVerificationByTokenHash(ctx, database, "hash-consume")
+	if err != nil {
+		t.Fatalf("GetEmailVerificationByTokenHash: %v", err)
+	}
+
+	if err := DeleteEmailVerification(ctx, database, v.ID); err != nil {
+		t.Fatalf("DeleteEmailVerification: %v", err)
+	}
+	if _, err := GetEmailVerificationByTokenHash(ctx, database, "hash-consume"); err != sql.ErrNoRows {
+		t.Errorf("consumed token error = %v, want sql.ErrNoRows", err)
+	}
+}
+
+// The expiry sweeps must only take rows that are actually past expires_at —
+// a sweep that drops live tokens would log users out of their own reset links.
+func TestDeleteExpiredEmailVerifications_SparesLiveRows(t *testing.T) {
+	database := testDB(t)
+	ctx := context.Background()
+
+	stale, err := CreateUser(ctx, database, "stale@example.com", "Stale", "hash123")
+	if err != nil {
+		t.Fatalf("CreateUser stale: %v", err)
+	}
+	live, err := CreateUser(ctx, database, "live@example.com", "Live", "hash123")
+	if err != nil {
+		t.Fatalf("CreateUser live: %v", err)
+	}
+	if err := CreateEmailVerification(ctx, database, stale.ID, "hash-stale", time.Now().Add(-time.Hour), nil); err != nil {
+		t.Fatalf("CreateEmailVerification stale: %v", err)
+	}
+	if err := CreateEmailVerification(ctx, database, live.ID, "hash-live", time.Now().Add(time.Hour), nil); err != nil {
+		t.Fatalf("CreateEmailVerification live: %v", err)
+	}
+
+	if err := DeleteExpiredEmailVerifications(ctx, database); err != nil {
+		t.Fatalf("DeleteExpiredEmailVerifications: %v", err)
+	}
+
+	var remaining int
+	if err := database.QueryRowContext(ctx,
+		`SELECT count(*) FROM email_verifications WHERE token_hash = $1`, "hash-stale").Scan(&remaining); err != nil {
+		t.Fatalf("count stale: %v", err)
+	}
+	if remaining != 0 {
+		t.Error("expired verification should have been swept")
+	}
+	if _, err := GetEmailVerificationByTokenHash(ctx, database, "hash-live"); err != nil {
+		t.Errorf("live verification should have survived the sweep: %v", err)
+	}
+}
+
+func TestDeleteExpiredPasswordResets_SparesLiveRows(t *testing.T) {
+	database := testDB(t)
+	ctx := context.Background()
+
+	stale, err := CreateUser(ctx, database, "stale-pr@example.com", "StalePR", "hash123")
+	if err != nil {
+		t.Fatalf("CreateUser stale: %v", err)
+	}
+	live, err := CreateUser(ctx, database, "live-pr@example.com", "LivePR", "hash123")
+	if err != nil {
+		t.Fatalf("CreateUser live: %v", err)
+	}
+	if err := CreatePasswordReset(ctx, database, stale.ID, "reset-stale", time.Now().Add(-time.Hour)); err != nil {
+		t.Fatalf("CreatePasswordReset stale: %v", err)
+	}
+	if err := CreatePasswordReset(ctx, database, live.ID, "reset-live", time.Now().Add(time.Hour)); err != nil {
+		t.Fatalf("CreatePasswordReset live: %v", err)
+	}
+
+	if err := DeleteExpiredPasswordResets(ctx, database); err != nil {
+		t.Fatalf("DeleteExpiredPasswordResets: %v", err)
+	}
+
+	var remaining int
+	if err := database.QueryRowContext(ctx,
+		`SELECT count(*) FROM password_resets WHERE token_hash = $1`, "reset-stale").Scan(&remaining); err != nil {
+		t.Fatalf("count stale: %v", err)
+	}
+	if remaining != 0 {
+		t.Error("expired password reset should have been swept")
+	}
+	if _, err := GetPasswordResetByTokenHash(ctx, database, "reset-live"); err != nil {
+		t.Errorf("live password reset should have survived the sweep: %v", err)
+	}
+}
