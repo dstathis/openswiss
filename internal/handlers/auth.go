@@ -382,13 +382,14 @@ func (h *AuthHandler) Logout(w http.ResponseWriter, r *http.Request) {
 func (h *AuthHandler) ForgotPasswordPage(w http.ResponseWriter, r *http.Request) {
 	h.Tmpl.ExecuteTemplate(w, "forgot_password.html", map[string]interface{}{
 		"User":        middleware.GetUser(r.Context()),
-		"SMTPEnabled": h.Email != nil && h.Email.Config.Enabled(),
+		"ShowForm":    true,
+		"SMTPEnabled": h.smtpEnabled(),
 		"CSRFToken":   middleware.CSRFToken(r),
 	})
 }
 
 func (h *AuthHandler) ForgotPassword(w http.ResponseWriter, r *http.Request) {
-	if h.Email == nil || !h.Email.Config.Enabled() {
+	if !h.smtpEnabled() {
 		http.Error(w, "Password reset is not available (SMTP not configured)", http.StatusServiceUnavailable)
 		return
 	}
@@ -400,7 +401,9 @@ func (h *AuthHandler) ForgotPassword(w http.ResponseWriter, r *http.Request) {
 
 	addr := r.FormValue("email")
 
-	// Always show success to avoid leaking whether the email exists
+	// Always show success to avoid leaking whether the email exists. ShowForm is
+	// deliberately absent: the result message stands alone, with no form to
+	// re-submit and no unavailable notice.
 	successData := map[string]interface{}{
 		"User":      middleware.GetUser(r.Context()),
 		"Success":   "If an account with that email exists, a reset link has been sent.",

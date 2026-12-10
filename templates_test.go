@@ -1116,3 +1116,51 @@ func TestTournamentManage_RoundHistoryVisibility(t *testing.T) {
 		t.Error("edit links must not render for staff below Co-organizer")
 	}
 }
+
+// The three data shapes below are what AuthHandler.ForgotPasswordPage and
+// AuthHandler.ForgotPassword actually pass to forgot_password.html. The
+// post-submit case is the regression guard: it once rendered the success
+// message and "Password reset is not available" on top of each other, because
+// the POST handler's map omits SMTPEnabled and the template's unavailable
+// notice sat in that key's else branch.
+func TestForgotPasswordPage_FormStates(t *testing.T) {
+	const unavailable = "Password reset is not available"
+
+	enabled := renderPage(t, "forgot_password.html", map[string]interface{}{
+		"ShowForm":    true,
+		"SMTPEnabled": true,
+		"CSRFToken":   "token",
+	})
+	if !strings.Contains(enabled, `action="/forgot-password"`) {
+		t.Error("SMTP-enabled page should render the reset request form")
+	}
+	if strings.Contains(enabled, unavailable) {
+		t.Error("SMTP-enabled page should not say password reset is unavailable")
+	}
+
+	disabled := renderPage(t, "forgot_password.html", map[string]interface{}{
+		"ShowForm":    true,
+		"SMTPEnabled": false,
+		"CSRFToken":   "token",
+	})
+	if !strings.Contains(disabled, unavailable) {
+		t.Error("SMTP-disabled page should explain that reset is unavailable")
+	}
+	if strings.Contains(disabled, "<form") {
+		t.Error("SMTP-disabled page should not render a form")
+	}
+
+	submitted := renderPage(t, "forgot_password.html", map[string]interface{}{
+		"Success":   "If an account with that email exists, a reset link has been sent.",
+		"CSRFToken": "token",
+	})
+	if !strings.Contains(submitted, "a reset link has been sent") {
+		t.Error("post-submit page should show the result message")
+	}
+	if strings.Contains(submitted, unavailable) {
+		t.Error("post-submit page must not contradict the success message")
+	}
+	if strings.Contains(submitted, "<form") {
+		t.Error("post-submit page should not re-render the form")
+	}
+}

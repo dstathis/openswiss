@@ -150,6 +150,9 @@ func TestAuthHandler_ForgotPasswordPage_SMTPDisabled(t *testing.T) {
 	if data["SMTPEnabled"] != false {
 		t.Errorf("expected SMTPEnabled=false, got %v", data["SMTPEnabled"])
 	}
+	if data["ShowForm"] != true {
+		t.Errorf("expected ShowForm=true, got %v", data["ShowForm"])
+	}
 }
 
 func TestAuthHandler_ForgotPasswordPage_SMTPEnabled(t *testing.T) {
@@ -162,6 +165,9 @@ func TestAuthHandler_ForgotPasswordPage_SMTPEnabled(t *testing.T) {
 	data := tmpl.calls[0].Data.(map[string]interface{})
 	if data["SMTPEnabled"] != true {
 		t.Errorf("expected SMTPEnabled=true, got %v", data["SMTPEnabled"])
+	}
+	if data["ShowForm"] != true {
+		t.Errorf("expected ShowForm=true, got %v", data["ShowForm"])
 	}
 }
 

@@ -185,7 +185,7 @@ func (h *StaffHandler) RemoveStaff(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *StaffHandler) sendGrantEmail(target, granter *models.User, t *models.Tournament, tier models.TournamentTier) {
-	if h.Email == nil || !h.Email.Config.Enabled() {
+	if !smtpEnabled(h.Email) {
 		return
 	}
 	url := fmt.Sprintf("%s/tournaments/%d", h.BaseURL, t.ID)
