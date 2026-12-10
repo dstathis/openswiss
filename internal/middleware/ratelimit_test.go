@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 )
 
 func TestRateLimiter_Allow(t *testing.T) {
@@ -75,4 +76,48 @@ func TestRateLimit_XForwardedFor(t *testing.T) {
 	if rec.Code != http.StatusTooManyRequests {
 		t.Errorf("second request: expected 429, got %d", rec.Code)
 	}
+}
+
+// gc is what keeps the limiter from being a memory leak: without it, every IP
+// that ever hit the server stays in the map forever.
+func TestRateLimiter_GCEvictsStaleKeysAndKeepsFresh(t *testing.T) {
+	// Built directly rather than via newRateLimiter so no gcLoop goroutine
+	// races with the assertions below.
+	rl := &rateLimiter{
+		requests: make(map[string][]time.Time),
+		limit:    5,
+		window:   time.Minute,
+	}
+	now := time.Now()
+	rl.requests["stale"] = []time.Time{now.Add(-2 * time.Minute)}
+	rl.requests["mixed"] = []time.Time{now.Add(-2 * time.Minute), now.Add(-time.Second)}
+
+	rl.gc()
+
+	if _, present := rl.requests["stale"]; present {
+		t.Error("a key whose every timestamp aged out should be deleted entirely")
+	}
+	if got := len(rl.requests["mixed"]); got != 1 {
+		t.Errorf("mixed key kept %d timestamps, want 1 (only the fresh one)", got)
+	}
+}
+
+// The background loop has to actually call gc on each tick.
+func TestRateLimiter_GCLoopRunsOnTick(t *testing.T) {
+	rl := newRateLimiter(5, 20*time.Millisecond)
+	rl.mu.Lock()
+	rl.requests["old"] = []time.Time{time.Now().Add(-time.Hour)}
+	rl.mu.Unlock()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		rl.mu.Lock()
+		_, present := rl.requests["old"]
+		rl.mu.Unlock()
+		if !present {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Error("gcLoop never swept the stale key")
 }

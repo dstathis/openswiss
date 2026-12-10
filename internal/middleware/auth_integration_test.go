@@ -5,53 +5,24 @@ package middleware
 import (
 	"context"
 	"database/sql"
-	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"os"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/dstathis/openswiss/internal/auth"
 	"github.com/dstathis/openswiss/internal/db"
 	"github.com/dstathis/openswiss/internal/models"
-	"github.com/golang-migrate/migrate/v4"
-	"github.com/golang-migrate/migrate/v4/database/postgres"
-	_ "github.com/golang-migrate/migrate/v4/source/file"
-	_ "github.com/lib/pq"
+	"github.com/dstathis/openswiss/internal/testsupport"
 )
 
+// testDB is a shim over testsupport.DB; the setup is shared across suites.
+// Note the previous local copy did not clean round_timers or tournament_staff;
+// the shared helper does.
 func testDB(t *testing.T) *sql.DB {
 	t.Helper()
-	dsn := os.Getenv("TEST_DATABASE_URL")
-	if dsn == "" {
-		t.Skip("TEST_DATABASE_URL not set, skipping integration test")
-	}
-	database, err := sql.Open("postgres", dsn)
-	if err != nil {
-		t.Fatalf("open db: %v", err)
-	}
-	if err := database.Ping(); err != nil {
-		t.Fatalf("ping db: %v", err)
-	}
-	driver, err := postgres.WithInstance(database, &postgres.Config{})
-	if err != nil {
-		t.Fatalf("create migration driver: %v", err)
-	}
-	m, err := migrate.NewWithDatabaseInstance("file://../../migrations", "postgres", driver)
-	if err != nil {
-		t.Fatalf("create migrator: %v", err)
-	}
-	if err := m.Up(); err != nil && err != migrate.ErrNoChange {
-		t.Fatalf("run migrations: %v", err)
-	}
-	for _, table := range []string{"matches", "tournament_results", "password_resets", "registrations", "api_keys", "sessions", "tournaments", "users"} {
-		if _, err := database.Exec(fmt.Sprintf("DELETE FROM %s", table)); err != nil {
-			t.Fatalf("clean table %s: %v", table, err)
-		}
-	}
-	t.Cleanup(func() { database.Close() })
-	return database
+	return testsupport.DB(t)
 }
 
 func TestSessionAuth_NoCookie(t *testing.T) {
@@ -252,5 +223,170 @@ func TestAPIKeyAuth_SkipsIfUserAlreadySet(t *testing.T) {
 	handler.ServeHTTP(rec, req)
 	if got != 7 {
 		t.Errorf("expected pre-set user id 7, got %d", got)
+	}
+}
+
+// AuthorizeTournament is the gate in front of every per-tournament mutation,
+// so each tier boundary is worth pinning down. Judge < CoOrganizer < Admin.
+func TestAuthorizeTournament_TierBoundaries(t *testing.T) {
+	database := testDB(t)
+	ctx := context.Background()
+
+	owner, err := db.CreateUser(ctx, database, "at-owner@example.com", "ATOwner", "hash")
+	if err != nil {
+		t.Fatalf("create owner: %v", err)
+	}
+	tourn := &models.Tournament{
+		Name: "Authz " + t.Name(), MaxPlayers: 16,
+		PointsWin: 3, PointsDraw: 1, PointsLoss: 0,
+		Status: models.TournamentStatusRegistrationOpen, OrganizerID: owner.ID,
+	}
+	if err := db.CreateTournament(ctx, database, tourn); err != nil {
+		t.Fatalf("create tournament: %v", err)
+	}
+
+	staffUser := func(name string, tier models.TournamentTier) *models.User {
+		u, err := db.CreateUser(ctx, database, name+"@example.com", name, "hash")
+		if err != nil {
+			t.Fatalf("create %s: %v", name, err)
+		}
+		if tier != "" {
+			s := &models.TournamentStaff{TournamentID: tourn.ID, UserID: u.ID, Tier: tier}
+			if err := db.AddTournamentStaff(ctx, database, s); err != nil {
+				t.Fatalf("add staff %s: %v", name, err)
+			}
+		}
+		return u
+	}
+
+	judge := staffUser("at-judge", models.TierJudge)
+	coOrg := staffUser("at-coorg", models.TierCoOrganizer)
+	admin := staffUser("at-admin", models.TierAdmin)
+	nobody := staffUser("at-nobody", "")
+	globalAdmin, err := db.CreateUser(ctx, database, "at-global@example.com", "ATGlobal", "hash")
+	if err != nil {
+		t.Fatalf("create global admin: %v", err)
+	}
+	if err := db.UpdateUserRoles(ctx, database, globalAdmin.ID, []string{models.RoleAdmin}); err != nil {
+		t.Fatalf("promote global admin: %v", err)
+	}
+	globalAdmin.Roles = []string{models.RoleAdmin}
+
+	cases := []struct {
+		user  *models.User
+		who   string
+		min   models.TournamentTier
+		allow bool
+	}{
+		{judge, "judge", models.TierJudge, true},
+		{judge, "judge", models.TierCoOrganizer, false},
+		{judge, "judge", models.TierAdmin, false},
+		{coOrg, "co-organizer", models.TierJudge, true},
+		{coOrg, "co-organizer", models.TierCoOrganizer, true},
+		{coOrg, "co-organizer", models.TierAdmin, false},
+		{admin, "tournament admin", models.TierJudge, true},
+		{admin, "tournament admin", models.TierAdmin, true},
+		{nobody, "non-staff", models.TierJudge, false},
+		{nil, "anonymous", models.TierJudge, false},
+		// A global admin outranks the staff table it never appears in.
+		{globalAdmin, "global admin", models.TierAdmin, true},
+	}
+
+	for _, tc := range cases {
+		req := httptest.NewRequest("POST", "/tournaments/1/next-round", nil)
+		if tc.user != nil {
+			req = req.WithContext(context.WithValue(req.Context(), UserContextKey, tc.user))
+		}
+		rec := httptest.NewRecorder()
+
+		got := AuthorizeTournament(rec, req, database, tourn.ID, tc.min)
+
+		if got != tc.allow {
+			t.Errorf("%s with min=%s: allowed=%v, want %v", tc.who, tc.min, got, tc.allow)
+		}
+		if !tc.allow && rec.Code != http.StatusForbidden {
+			t.Errorf("%s with min=%s: status = %d, want 403", tc.who, tc.min, rec.Code)
+		}
+	}
+}
+
+// A denial has to speak the caller's dialect: JSON under /api/, plain text for
+// the web UI. Handing a browser a JSON blob (or an API client an HTML error)
+// is how clients end up unable to report the real reason.
+func TestAuthorizeTournament_DenialResponseShape(t *testing.T) {
+	database := testDB(t)
+	ctx := context.Background()
+
+	owner, err := db.CreateUser(ctx, database, "shape-owner@example.com", "ShapeOwner", "hash")
+	if err != nil {
+		t.Fatalf("create owner: %v", err)
+	}
+	tourn := &models.Tournament{
+		Name: "Shape " + t.Name(), MaxPlayers: 16,
+		PointsWin: 3, PointsDraw: 1, PointsLoss: 0,
+		Status: models.TournamentStatusRegistrationOpen, OrganizerID: owner.ID,
+	}
+	if err := db.CreateTournament(ctx, database, tourn); err != nil {
+		t.Fatalf("create tournament: %v", err)
+	}
+	outsider, err := db.CreateUser(ctx, database, "shape-out@example.com", "ShapeOut", "hash")
+	if err != nil {
+		t.Fatalf("create outsider: %v", err)
+	}
+
+	for _, tc := range []struct {
+		path        string
+		wantJSON    bool
+		wantInBody  string
+		contentType string
+	}{
+		{"/api/tournaments/1/rounds", true, `{"error":"forbidden"}`, "application/json"},
+		{"/tournaments/1/manage", false, "Forbidden", ""},
+	} {
+		req := httptest.NewRequest("POST", tc.path, nil)
+		req = req.WithContext(context.WithValue(req.Context(), UserContextKey, outsider))
+		rec := httptest.NewRecorder()
+
+		if AuthorizeTournament(rec, req, database, tourn.ID, models.TierJudge) {
+			t.Fatalf("%s: outsider should be denied", tc.path)
+		}
+		if rec.Code != http.StatusForbidden {
+			t.Errorf("%s: status = %d, want 403", tc.path, rec.Code)
+		}
+		if body := rec.Body.String(); !strings.Contains(body, tc.wantInBody) {
+			t.Errorf("%s: body = %q, want it to contain %q", tc.path, body, tc.wantInBody)
+		}
+		if tc.wantJSON {
+			if ct := rec.Header().Get("Content-Type"); ct != tc.contentType {
+				t.Errorf("%s: Content-Type = %q, want %q", tc.path, ct, tc.contentType)
+			}
+		}
+	}
+}
+
+// A database failure must deny rather than fall through. If a broken query
+// returned "authorized" the tier check would be bypassed entirely.
+func TestAuthorizeTournament_DatabaseErrorDenies(t *testing.T) {
+	database := testDB(t)
+	ctx := context.Background()
+
+	user, err := db.CreateUser(ctx, database, "dberr@example.com", "DBErr", "hash")
+	if err != nil {
+		t.Fatalf("create user: %v", err)
+	}
+	// Closing the pool is the cheapest honest way to make the tier lookup fail.
+	if err := database.Close(); err != nil {
+		t.Fatalf("close db: %v", err)
+	}
+
+	req := httptest.NewRequest("POST", "/tournaments/1/manage", nil)
+	req = req.WithContext(context.WithValue(req.Context(), UserContextKey, user))
+	rec := httptest.NewRecorder()
+
+	if AuthorizeTournament(rec, req, database, 1, models.TierJudge) {
+		t.Error("a failed tier lookup must not authorize the request")
+	}
+	if rec.Code != http.StatusInternalServerError {
+		t.Errorf("status = %d, want 500", rec.Code)
 	}
 }
