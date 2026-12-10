@@ -2,12 +2,14 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"html/template"
 	"io"
 	"io/fs"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -65,13 +67,77 @@ func runServe(_ []string) {
 		From:     os.Getenv("SMTP_FROM"),
 	}}
 
+	r, err := buildRouter(database, renderer, emailSender, serverConfig{
+		secureCookies:  secureCookies,
+		baseURL:        baseURL,
+		rateLimit:      rateLimit,
+		authRateLimit:  authRateLimit,
+		trustedProxies: trustedProxies,
+	})
+	if err != nil {
+		fatal("build router", "err", err)
+	}
+
+	srv := &http.Server{
+		Addr:              listen,
+		Handler:           r,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      60 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
+
+	serverErr := make(chan error, 1)
+	go func() {
+		slog.Info("openswiss listening", "addr", listen)
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			serverErr <- err
+		}
+		close(serverErr)
+	}()
+
+	// Wait for SIGINT/SIGTERM or a fatal server error.
+	stop := make(chan os.Signal, 1)
+	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
+
+	select {
+	case err := <-serverErr:
+		fatal("listen", "err", err)
+	case sig := <-stop:
+		slog.Info("received signal, shutting down", "signal", sig.String())
+	}
+
+	// Give in-flight requests up to 30s to finish before forcing the close.
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		slog.Error("graceful shutdown failed", "err", err)
+	}
+}
+
+// serverConfig is the subset of runServe's environment that the router needs.
+type serverConfig struct {
+	secureCookies  bool
+	baseURL        string
+	rateLimit      int
+	authRateLimit  int
+	trustedProxies []*net.IPNet
+}
+
+// buildRouter wires every handler, middleware and route onto a chi router.
+//
+// Split out of runServe so the wiring is testable: a route that is never
+// registered, or one left outside its auth group, is otherwise invisible until
+// someone hits it in production. Middleware order is load-bearing and is
+// commented inline.
+func buildRouter(database *sql.DB, renderer handlers.TemplateRenderer, emailSender *email.Sender, cfg serverConfig) (http.Handler, error) {
 	tournamentH := &handlers.TournamentHandler{DB: database, Tmpl: renderer}
-	authH := &handlers.AuthHandler{DB: database, Tmpl: renderer, Email: emailSender, BaseURL: baseURL, SecureCookies: secureCookies}
+	authH := &handlers.AuthHandler{DB: database, Tmpl: renderer, Email: emailSender, BaseURL: cfg.baseURL, SecureCookies: cfg.secureCookies}
 	playerH := &handlers.PlayerHandler{DB: database, Tmpl: renderer}
 	statsH := &handlers.StatsHandler{DB: database, Tmpl: renderer}
 	adminH := &handlers.AdminHandler{DB: database, Tmpl: renderer}
-	staffH := &handlers.StaffHandler{DB: database, Tmpl: renderer, Email: emailSender, BaseURL: baseURL}
-	accountH := &handlers.AccountHandler{DB: database, Tmpl: renderer, Email: emailSender, BaseURL: baseURL}
+	staffH := &handlers.StaffHandler{DB: database, Tmpl: renderer, Email: emailSender, BaseURL: cfg.baseURL}
+	accountH := &handlers.AccountHandler{DB: database, Tmpl: renderer, Email: emailSender, BaseURL: cfg.baseURL}
 
 	tournamentAPI := &api.TournamentAPI{DB: database}
 	playersAPI := &api.PlayersAPI{DB: database}
@@ -81,7 +147,7 @@ func runServe(_ []string) {
 	usersAPI := &api.UsersAPI{DB: database}
 	statsAPI := &api.StatsAPI{DB: database}
 	adminAPI := &api.AdminAPI{DB: database}
-	staffAPI := &api.StaffAPI{DB: database, Email: emailSender, BaseURL: baseURL}
+	staffAPI := &api.StaffAPI{DB: database, Email: emailSender, BaseURL: cfg.baseURL}
 
 	collector := metrics.New()
 
@@ -94,8 +160,8 @@ func runServe(_ []string) {
 	r.Use(mw.Recover)
 	// RealIP must come before any middleware that keys on the client IP
 	// (rate limiter, future audit logging) so they all see the same value.
-	r.Use(mw.RealIP(trustedProxies))
-	r.Use(mw.SecureHeaders(secureCookies))
+	r.Use(mw.RealIP(cfg.trustedProxies))
+	r.Use(mw.SecureHeaders(cfg.secureCookies))
 	r.Use(collector.Wrap)
 	r.Use(mw.MaxBodySize(2 << 20))
 	r.Use(mw.SessionAuth(database))
@@ -103,7 +169,7 @@ func runServe(_ []string) {
 
 	staticSub, err := fs.Sub(staticFS, "static")
 	if err != nil {
-		fatal("static fs", "err", err)
+		return nil, fmt.Errorf("static fs: %w", err)
 	}
 	r.Handle("/static/*", http.StripPrefix("/static/", http.FileServer(http.FS(staticSub))))
 	r.Get("/metrics", collector.Handler())
@@ -130,7 +196,7 @@ func runServe(_ []string) {
 
 	// Public web routes (CSRF-protected for state-changing requests).
 	r.Group(func(r chi.Router) {
-		r.Use(mw.CSRFProtect(secureCookies))
+		r.Use(mw.CSRFProtect(cfg.secureCookies))
 
 		r.Get("/", tournamentH.Home)
 		r.Get("/tournaments", tournamentH.List)
@@ -145,7 +211,7 @@ func runServe(_ []string) {
 		// per-account lockout enforced inside the Login handler. Together
 		// they bound credential-stuffing throughput from any single source.
 		r.Group(func(r chi.Router) {
-			r.Use(mw.RateLimit(authRateLimit))
+			r.Use(mw.RateLimit(cfg.authRateLimit))
 
 			r.Get("/login", authH.LoginPage)
 			r.Post("/login", authH.Login)
@@ -175,7 +241,7 @@ func runServe(_ []string) {
 			// limit as the login form — a live session shouldn't buy an
 			// attacker an unmetered password oracle.
 			r.Group(func(r chi.Router) {
-				r.Use(mw.RateLimit(authRateLimit))
+				r.Use(mw.RateLimit(cfg.authRateLimit))
 
 				r.Post("/account/password", accountH.ChangePassword)
 				r.Post("/account/email", accountH.ChangeEmail)
@@ -195,7 +261,7 @@ func runServe(_ []string) {
 		// request is unbounded parse work.
 		r.Group(func(r chi.Router) {
 			r.Use(mw.RequireAuth)
-			r.Use(mw.RateLimit(rateLimit))
+			r.Use(mw.RateLimit(cfg.rateLimit))
 
 			r.Post("/tournaments/preview-description", tournamentH.PreviewDescription)
 		})
@@ -254,7 +320,7 @@ func runServe(_ []string) {
 
 	// REST API (no CSRF; rate-limited; auth by session or API key).
 	r.Route("/api/v1", func(r chi.Router) {
-		r.Use(mw.RateLimit(rateLimit))
+		r.Use(mw.RateLimit(cfg.rateLimit))
 
 		// Public
 		r.Get("/tournaments", tournamentAPI.List)
@@ -338,41 +404,7 @@ func runServe(_ []string) {
 		})
 	})
 
-	srv := &http.Server{
-		Addr:              listen,
-		Handler:           r,
-		ReadHeaderTimeout: 10 * time.Second,
-		ReadTimeout:       30 * time.Second,
-		WriteTimeout:      60 * time.Second,
-		IdleTimeout:       120 * time.Second,
-	}
-
-	serverErr := make(chan error, 1)
-	go func() {
-		slog.Info("openswiss listening", "addr", listen)
-		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			serverErr <- err
-		}
-		close(serverErr)
-	}()
-
-	// Wait for SIGINT/SIGTERM or a fatal server error.
-	stop := make(chan os.Signal, 1)
-	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
-
-	select {
-	case err := <-serverErr:
-		fatal("listen", "err", err)
-	case sig := <-stop:
-		slog.Info("received signal, shutting down", "signal", sig.String())
-	}
-
-	// Give in-flight requests up to 30s to finish before forcing the close.
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	if err := srv.Shutdown(shutdownCtx); err != nil {
-		slog.Error("graceful shutdown failed", "err", err)
-	}
+	return r, nil
 }
 
 // templateFuncs are exposed to all templates.

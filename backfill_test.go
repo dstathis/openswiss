@@ -6,6 +6,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/dstathis/openswiss/internal/db"
@@ -136,4 +137,70 @@ func registrationFor(t *testing.T, database *sql.DB, tournamentID int64) int64 {
 		t.Fatalf("create guest registration: %v", err)
 	}
 	return reg.ID
+}
+
+// A finished tournament with no engine state has nothing to project. That is a
+// normal state (an event cancelled before it started), not an error, so
+// backfillOne must return nil rather than failing the whole run.
+func TestBackfillOne_NoEngineStateIsNotAnError(t *testing.T) {
+	database := backfillTestDB(t)
+	ctx := context.Background()
+
+	id := tournamentWithStatus(t, database, "bf-noengine", models.TournamentStatusFinished)
+
+	if err := backfillOne(ctx, database, id, false); err != nil {
+		t.Errorf("backfillOne: %v, want nil for a tournament with no engine state", err)
+	}
+
+	var rows int
+	if err := database.QueryRowContext(ctx,
+		`SELECT count(*) FROM tournament_results WHERE tournament_id = $1`, id).Scan(&rows); err != nil {
+		t.Fatalf("count results: %v", err)
+	}
+	if rows != 0 {
+		t.Errorf("projected %d rows for a tournament with no engine state, want 0", rows)
+	}
+}
+
+// Note on what is deliberately not tested here: backfillOne's "load engine
+// state" error branch is unreachable from the database. engine_state is a JSON
+// column, so Postgres rejects malformed JSON on write, and swisstools accepts
+// any well-formed JSON object. There is no value this test can store that
+// reaches that return.
+
+func TestBackfillOne_UnknownTournamentIsReported(t *testing.T) {
+	database := backfillTestDB(t)
+
+	err := backfillOne(context.Background(), database, 999999, false)
+	if err == nil {
+		t.Fatal("expected an error for a tournament that does not exist")
+	}
+	if !strings.Contains(err.Error(), "get tournament") {
+		t.Errorf("error = %v, want it to name the failing step", err)
+	}
+}
+
+// applyMigrations runs from the embedded FS and must be idempotent: the
+// migrate service runs on every deploy, and a second run has to be a no-op
+// rather than an error.
+func TestApplyMigrations_IsIdempotent(t *testing.T) {
+	database := backfillTestDB(t)
+
+	if err := applyMigrations(database); err != nil {
+		t.Fatalf("applyMigrations: %v", err)
+	}
+	if err := applyMigrations(database); err != nil {
+		t.Errorf("second applyMigrations: %v, want a no-op", err)
+	}
+
+	// Sanity-check that the schema is actually there.
+	var exists bool
+	if err := database.QueryRow(
+		`SELECT EXISTS (SELECT 1 FROM information_schema.tables
+		  WHERE table_schema = 'public' AND table_name = 'tournaments')`).Scan(&exists); err != nil {
+		t.Fatalf("check schema: %v", err)
+	}
+	if !exists {
+		t.Error("migrations did not create the tournaments table")
+	}
 }

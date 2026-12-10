@@ -81,8 +81,21 @@ func fatal(msg string, args ...any) {
 	os.Exit(1)
 }
 
+// dbConnectAttempts and dbConnectDelay bound how long openDB waits for the
+// database to come up. They are variables rather than constants so tests can
+// exercise the give-up path without sitting through half a minute of retries;
+// nothing in production changes them.
+var (
+	dbConnectAttempts = 30
+	dbConnectDelay    = time.Second
+)
+
 // openDB opens the PostgreSQL connection, configures pool limits, and waits
 // for the database to accept connections. Used by both serve and migrate.
+//
+// The retry loop exists because the app and its database usually start
+// together: on a cold `docker compose up` Postgres is not accepting
+// connections yet, and failing immediately would crash-loop the container.
 func openDB(dsn string) (*sql.DB, error) {
 	database, err := sql.Open("postgres", dsn)
 	if err != nil {
@@ -94,11 +107,11 @@ func openDB(dsn string) (*sql.DB, error) {
 	database.SetConnMaxLifetime(30 * time.Minute)
 	database.SetConnMaxIdleTime(5 * time.Minute)
 
-	for i := 0; i < 30; i++ {
+	for i := 0; i < dbConnectAttempts; i++ {
 		if err = database.Ping(); err == nil {
 			return database, nil
 		}
-		time.Sleep(time.Second)
+		time.Sleep(dbConnectDelay)
 	}
 	database.Close()
 	return nil, fmt.Errorf("ping: %w", err)
